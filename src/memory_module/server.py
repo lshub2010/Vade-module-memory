@@ -175,10 +175,12 @@ class MemoryService:
         self.backend = backend or SqliteBackend(self.settings, clock=clock)
         self.embedder = embedder or build_embedder(self.settings)
         self.tools = tools_module.MemoryTools(self.backend, self.embedder, self.settings, clock=clock)
-        self.rpc = RpcDispatcher(self.backend, self.settings)
         #: M4b is optional and off by default (C-18 `[evolve].enabled=false`).
+        #: RFC-0017: the dispatcher sees both so `admin_stats` can report the
+        #: connection state without re-reading the environment.
         #: Without it, `handle_event` stays exactly M4a's TTL behaviour.
         self.evolve = evolve
+        self.rpc = RpcDispatcher(self.backend, self.settings, evolve=evolve, llm=llm)
         self.worker: EvolveWorker | None = None
         if evolve is not None and evolve.enabled:
             pipeline = EvolvePipeline(
