@@ -342,3 +342,59 @@ def test_admin_list_rejects_non_finite_time_filters(tmp_path):
             service.handle_rpc("memory/admin_list", {"from": bad, "limit": 10})
         assert exc.value.code == "INVALID_ARGUMENT", bad
     service.close()
+
+
+# ---------------------------------------------------------------- RFC-0017
+def _evolve_stats(tmp_path, monkeypatch, *, enabled=True, base_url="", model="",
+                  key_env="MEMORY_API_KEY", key_value=""):
+    from memory_module.evolve.config import EvolveSettings
+
+    monkeypatch.setenv(key_env, key_value)
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url=base_url, evolve_llm_model=model,
+        evolve_llm_api_key_env=key_env,
+    )
+    llm = object() if base_url else None
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=enabled), llm=llm,
+    )
+    return service.handle_rpc("memory/admin_stats", {})
+
+
+def test_evolve_stats_is_null_when_evolve_is_disabled(tmp_path, monkeypatch):
+    assert _evolve_stats(tmp_path, monkeypatch, enabled=False)["evolve"] is None
+
+
+def test_evolve_stats_reports_not_configured_without_a_base_url(tmp_path, monkeypatch):
+    block = _evolve_stats(tmp_path, monkeypatch, base_url="")["evolve"]
+    assert block["enabled"] is True and block["read_only"] is True
+    assert block["configured"] is False
+    assert block["base_url"] is None
+    assert block["label"] == "cheap" and block["model_id"] == "cheap"
+
+
+def test_evolve_stats_reports_the_real_model_id_and_verbatim_base_url(tmp_path, monkeypatch):
+    block = _evolve_stats(
+        tmp_path, monkeypatch, base_url="https://up.example/v1",
+        model="vendor-small", key_value="",
+    )["evolve"]
+    assert block["configured"] is True
+    assert block["model_id"] == "vendor-small"
+    assert block["base_url"] == "https://up.example/v1"
+    assert block["key_present"] is False  # empty variable is presence=False, not an error
+
+
+def test_evolve_stats_never_contains_the_key_value(tmp_path, monkeypatch):
+    import json
+    secret = "sk-live-9f3c1a7e5b2d4c8f-not-real"
+    stats = _evolve_stats(
+        tmp_path, monkeypatch, base_url="https://up.example/v1",
+        model="vendor-small", key_env="MY_TEST_KEY", key_value=secret,
+    )
+    block = stats["evolve"]
+    assert block["api_key_env"] == "MY_TEST_KEY"
+    assert block["key_present"] is True
+    # RFC-0017 A5: the whole response must be clean, not just the block.
+    assert secret not in json.dumps(stats)
