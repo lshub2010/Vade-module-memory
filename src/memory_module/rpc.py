@@ -19,6 +19,7 @@ dispatcher separately; see README "Known limitations".
 
 from __future__ import annotations
 
+import os
 from typing import Any, Mapping
 
 from .errors import MemoryFailure
@@ -136,9 +137,20 @@ def _staging_item(staging: StagingRecord) -> dict[str, Any]:
 class RpcDispatcher:
     """Validate params, call the backend, return the C-16 response shape."""
 
-    def __init__(self, backend: MemoryBackend, settings: MemorySettings) -> None:
+    def __init__(
+        self,
+        backend: MemoryBackend,
+        settings: MemorySettings,
+        *,
+        evolve: Any = None,
+        llm: Any = None,
+    ) -> None:
         self.backend = backend
         self.settings = settings
+        #: RFC-0017: the stats response reports the module's OWN connection
+        #: state. `evolve=None` (M4a-only deployments) keeps `evolve: null`.
+        self.evolve = evolve
+        self.llm = llm
 
     def dispatch(self, method: str, params: Any = None) -> dict[str, Any]:
         if not isinstance(method, str) or method not in MEMORY_RPC_METHODS:
@@ -242,7 +254,34 @@ class RpcDispatcher:
         return {"ok": True}
 
     def _memory_admin_stats(self, params: dict[str, Any]) -> dict[str, Any]:
-        return self.backend.admin_stats()
+        stats = self.backend.admin_stats()
+        stats["evolve"] = self._evolve_view()
+        return stats
+
+    def _evolve_view(self) -> dict[str, Any] | None:
+        """RFC-0017 §4.1: observation only, and never a secret.
+
+        `api_key_env` is the variable's NAME and `key_present` is a boolean —
+        returning the key, its length or a hash would turn the config page into
+        a credential exfiltration path (design §7.9.1 rule 4).
+        """
+        evolve = self.evolve
+        if evolve is None or not getattr(evolve, "enabled", False):
+            return None
+        label = str(getattr(evolve, "model", "") or "") or None
+        model_id = (self.settings.evolve_llm_model or label)
+        base_url = self.settings.evolve_llm_base_url or None
+        env_name = self.settings.evolve_llm_api_key_env
+        return {
+            "enabled": True,
+            "read_only": True,
+            "configured": bool(base_url) and self.llm is not None,
+            "label": label,
+            "model_id": model_id,
+            "base_url": base_url,
+            "api_key_env": env_name,
+            "key_present": bool((os.environ.get(env_name) or "").strip()),
+        }
 
 
 def handle_event(backend: MemoryBackend, topic: str, payload: Any = None) -> dict[str, Any]:
