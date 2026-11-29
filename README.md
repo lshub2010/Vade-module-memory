@@ -83,7 +83,7 @@ C-18 把 evolver 的写预算单独定义为 `evolve.session_char_limit`，若�
 | `memory/admin_promote` | `{id, by}` | `{ok, id}`，写 `promoted_by="admin:<name>"` |
 | `memory/admin_archive` | `{id, reason, by}` | `{ok}`，软归档 |
 | `memory/admin_restore` | `{id, by}` | `{ok}`，`archived → active` |
-| `memory/admin_stats` | `{}` | `{global_count, global_limit, staging_count, archived_count, oldest_at}` |
+| `memory/admin_stats` | `{}` | `{global_count, global_limit, staging_count, archived_count, oldest_at, evolve?}` —— `evolve` 是 RFC-0017 的只读连接状态，绝不返回密钥 |
 
 三条硬约束：
 

@@ -387,12 +387,14 @@ def test_evolve_stats_reports_the_real_model_id_and_verbatim_base_url(tmp_path, 
 
 
 def test_evolve_stats_never_contains_the_key_value(tmp_path, monkeypatch):
-    secret = "sk-test-not-a-real-key"
-    block = _evolve_stats(
+    import json
+    secret = "sk-live-9f3c1a7e5b2d4c8f-not-real"
+    stats = _evolve_stats(
         tmp_path, monkeypatch, base_url="https://up.example/v1",
         model="vendor-small", key_env="MY_TEST_KEY", key_value=secret,
-    )["evolve"]
+    )
+    block = stats["evolve"]
     assert block["api_key_env"] == "MY_TEST_KEY"
     assert block["key_present"] is True
-    import json
-    assert secret not in json.dumps(block)
+    # RFC-0017 A5: the whole response must be clean, not just the block.
+    assert secret not in json.dumps(stats)

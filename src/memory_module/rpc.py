@@ -269,7 +269,7 @@ class RpcDispatcher:
         if evolve is None or not getattr(evolve, "enabled", False):
             return None
         label = str(getattr(evolve, "model", "") or "") or None
-        model_id = (self.settings.evolve_llm_model or label)
+        model_id = ((self.settings.evolve_llm_model or "").strip() or label)
         base_url = self.settings.evolve_llm_base_url or None
         env_name = self.settings.evolve_llm_api_key_env
         return {
