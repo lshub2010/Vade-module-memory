@@ -235,6 +235,12 @@ class MemoryService:
             # documented behaviour and better than keeping a dead client.
             self.llm = build_evolve_llm(settings, self.evolve)
             self.rpc.llm = self.llm
+            # RFC-0018: the dispatcher was built with a settings *snapshot*
+            # (`RpcDispatcher(self.backend, self.settings, ...)`), so a rebuilt
+            # `self.settings` must be pushed into it too. Without this,
+            # `memory/admin_stats` keeps reporting the startup endpoint and
+            # `evolve.configured` stays false after a config push.
+            self.rpc.settings = settings
             _log.info(
                 "config applied revision=%s changed=%s configured=%s",
                 revision, changed, bool(self.llm),
