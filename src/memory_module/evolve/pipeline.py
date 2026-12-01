@@ -96,6 +96,17 @@ class EvolvePipeline:
         self._last_turn: dict[str, str] = {}
         self._negative_turns: dict[str, set[str]] = {}
 
+    def set_llm(self, llm: LlmCallable | None) -> None:
+        """Rebind every model consumer built at construction (RFC-0018).
+
+        `reviewer` and `summarizer` each own an `EvolveLLM` created here; a hot
+        config that only replaced `service.llm` left them on the startup client,
+        so `admin_stats` reported the new endpoint while `turn_review` /
+        `session_close` still degraded with `reason=no_llm`.
+        """
+        self.reviewer.set_llm(llm)
+        self.summarizer.set_llm(llm)
+
     # --------------------------------------------------------------- events
     async def on_event(self, topic: str, payload: Any = None) -> dict[str, Any]:
         """Dispatch the two subscribed topics; anything else is dropped loudly."""

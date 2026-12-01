@@ -258,6 +258,10 @@ class SessionSummarizer:
             memory_write_limit or settings.session_char_limit,
         )
 
+    def set_llm(self, llm: LlmCallable | None) -> None:
+        """Rebind the model callable after a hot config change (RFC-0018)."""
+        self._llm.set_call(llm)
+
     # ----------------------------------------------------------------- entry
     async def on_session_close(self, payload: Mapping[str, Any] | None) -> SummaryOutcome:
         try:

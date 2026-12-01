@@ -316,6 +316,10 @@ class SkillGenerator:
         )
         self.model = model
 
+    def set_llm(self, llm: LlmCallable | None) -> None:
+        """Rebind the model callable after a hot config change (RFC-0018)."""
+        self._llm.set_call(llm)
+
     async def maybe_propose(
         self,
         *,

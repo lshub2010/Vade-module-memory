@@ -265,6 +265,10 @@ class TurnReviewer:
         self._counts.pop(session_id, None)
         self._summaries.pop(session_id, None)
 
+    def set_llm(self, llm: LlmCallable | None) -> None:
+        """Rebind the model callable after a hot config change (RFC-0018)."""
+        self._llm.set_call(llm)
+
     # ----------------------------------------------------------------- entry
     async def on_turn(self, payload: Mapping[str, Any] | None) -> ReviewOutcome:
         try:

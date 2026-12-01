@@ -241,6 +241,13 @@ class MemoryService:
             # `memory/admin_stats` keeps reporting the startup endpoint and
             # `evolve.configured` stays false after a config push.
             self.rpc.settings = settings
+            # RFC-0018: the worker's consumers (`TurnReviewer`, `SessionSummarizer`,
+            # `SkillGenerator`) each built an `EvolveLLM` from the STARTUP callable
+            # and never looked at `self.llm` again. Rebuilding only the service
+            # client made `admin_stats` say "configured" while every trigger still
+            # degraded with `reason=no_llm` — a config that is seen but not applied.
+            if self.worker is not None:
+                self.worker.set_llm(self.llm)
             _log.info(
                 "config applied revision=%s changed=%s configured=%s",
                 revision, changed, bool(self.llm),
