@@ -184,6 +184,14 @@ class MemoryService:
         self.llm = llm
         #: RFC-0018: last `module/config` revision applied. 0 = none yet.
         self.config_revision = 0
+        #: RFC-0018: the values that revision carried. Revisions alone are not a
+        #: safe identity: core keeps `_config_pushes` in memory only, so after a
+        #: core restart the first push is revision=1 again while this process may
+        #: still hold revision=N. Dropping everything with `revision <=
+        #: config_revision` then starved the module until core happened to bump
+        #: past N. Pairing the revision with the payload makes a resend idempotent
+        #: and a restarted core's low revision still land.
+        self.config_values: dict[str, Any] = {}
         self.rpc = RpcDispatcher(self.backend, self.settings, evolve=evolve, llm=llm)
         self.worker: EvolveWorker | None = None
         if evolve is not None and evolve.enabled:
@@ -206,13 +214,20 @@ class MemoryService:
     def apply_config(self, revision: int, values: Mapping[str, Any]) -> bool:
         """Apply one `module/config` revision (RFC-0018).
 
-        Idempotent by revision: core resends the same revision after a reconnect,
-        and re-applying it must not rebuild a working client. Only the keys the
-        manifest declared arrive here — core filtered everything else.
+        Idempotent by (revision, values): core resends the same revision after a
+        reconnect, and re-applying it must not rebuild a working client. Only the
+        keys the manifest declared arrive here — core filtered everything else.
+
+        A *newer* revision is not the only thing that may be applied: core's
+        revision counter lives in memory, so a restarted core restarts at 1 while
+        this process still sits at N. The payload decides in that case — the same
+        revision with the same values is a resend, a different payload is a real
+        change and must not be dropped.
 
         Returns `False` when nothing changed, which is not an error.
         """
-        if revision <= self.config_revision:
+        resend = dict(values) == self.config_values
+        if revision <= self.config_revision and resend:
             return False
         changed = False
         settings = self.settings
@@ -252,7 +267,16 @@ class MemoryService:
                 "config applied revision=%s changed=%s configured=%s",
                 revision, changed, bool(self.llm),
             )
+        elif revision <= self.config_revision:
+            # A restarted core re-sends revision=1 with a payload this process has
+            # not seen. Recording it without a settings change is still progress:
+            # the next resend must be recognised as an idempotent repeat.
+            _log.info(
+                "config accepted revision=%s after a lower revision=%s (re-run, no change)",
+                revision, self.config_revision,
+            )
         self.config_revision = revision
+        self.config_values = dict(values)
         return changed
 
     def call_tool(
