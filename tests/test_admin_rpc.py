@@ -431,6 +431,44 @@ def test_apply_config_rebuilds_the_client_and_is_idempotent_by_revision(tmp_path
     assert service.settings.evolve_llm_base_url == "https://up.example/v1"
 
 
+def test_apply_config_rebinds_the_worker_model_client(tmp_path, monkeypatch):
+    """A pushed endpoint must reach the worker, not only `admin_stats`.
+
+    `EvolvePipeline` froze the startup callable into each consumer's `EvolveLLM`
+    at construction. Rebuilding `service.llm` without rebinding them meant the
+    stats view said "configured" while `turn_review` / `session_close` still
+    degraded with `reason=no_llm` — seen, but not applied.
+    """
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+    worker = service.worker
+    assert worker is not None
+    assert worker.pipeline.reviewer._llm._call is None
+    assert worker.pipeline.summarizer._llm._call is None
+
+    # No network: the rebuilt client is a sentinel we can follow by identity.
+    rebuilt = object()
+    monkeypatch.setattr("memory_module.server.build_evolve_llm", lambda *a, **kw: rebuilt)
+
+    assert service.apply_config(1, {
+        "evolve_llm_base_url": "https://up.example/v1",
+        "evolve_llm_model": "vendor-small",
+    }) is True
+
+    assert service.llm is rebuilt
+    assert worker.pipeline.reviewer._llm._call is rebuilt
+    assert worker.pipeline.summarizer._llm._call is rebuilt
+    assert worker.skillgen is not None and worker.skillgen._llm._call is rebuilt
+
+
 def test_apply_config_clears_the_client_when_the_endpoint_is_emptied(tmp_path):
     from memory_module.evolve.config import EvolveSettings
 
@@ -448,4 +486,8 @@ def test_apply_config_clears_the_client_when_the_endpoint_is_emptied(tmp_path):
     # Empty endpoint = no upstream: the four triggers fall back to pure rules,
     # which is the documented behaviour, not an error.
     assert service.llm is None
+    assert service.worker is not None
+    # An emptied endpoint must reach the worker too — a stale client would keep
+    # calling a decommissioned upstream.
+    assert service.worker.pipeline.reviewer._llm._call is None
     assert service.handle_rpc("memory/admin_stats", {})["evolve"]["configured"] is False
