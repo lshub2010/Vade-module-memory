@@ -426,9 +426,48 @@ def test_apply_config_rebuilds_the_client_and_is_idempotent_by_revision(tmp_path
     assert block["configured"] is True and block["base_url"] == "https://up.example/v1"
     assert block["model_id"] == "vendor-small"
 
-    # A reconnect resends the same revision: nothing may be rebuilt.
-    assert service.apply_config(1, {"evolve_llm_base_url": "https://other.example/v1"}) is False
+    # A reconnect resends the same revision *and* the same values: nothing may
+    # be rebuilt. (A different payload under the same revision is a restarted
+    # core, covered by `test_apply_config_accepts_a_restarted_cores_lower_revision`.)
+    assert service.apply_config(1, {"evolve_llm_base_url": "https://up.example/v1",
+                                    "evolve_llm_model": "vendor-small"}) is False
     assert service.settings.evolve_llm_base_url == "https://up.example/v1"
+
+
+def test_apply_config_accepts_a_restarted_cores_lower_revision(tmp_path):
+    """RFC-0018: core's revision counter is in memory; the module's is not lost.
+
+    After a core restart the first `module/config` push is revision=1 again while
+    this process still holds revision=5. Using the revision alone as the guard
+    discarded that push and starved the module until core happened to count past
+    5 — a config that never lands. The payload disambiguates: a lower revision
+    with different values is a real change, the same values are a resend.
+    """
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+
+    assert service.apply_config(5, {"evolve_llm_base_url": "https://a.example/v1",
+                                    "evolve_llm_model": "vendor-a"}) is True
+    assert service.config_revision == 5
+    assert service.settings.evolve_llm_model == "vendor-a"
+
+    # Restarted core: revision=1, but a different endpoint/model. Must land.
+    restarted = {"evolve_llm_base_url": "https://b.example/v1", "evolve_llm_model": "vendor-b"}
+    assert service.apply_config(1, restarted) is True
+    assert service.settings.evolve_llm_base_url == "https://b.example/v1"
+    assert service.settings.evolve_llm_model == "vendor-b"
+
+    # ...and the resend of that same push is still an idempotent no-op.
+    assert service.apply_config(1, dict(restarted)) is False
+    assert service.settings.evolve_llm_model == "vendor-b"
 
 
 def test_apply_config_rebinds_the_worker_model_client(tmp_path, monkeypatch):
