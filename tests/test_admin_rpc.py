@@ -398,3 +398,54 @@ def test_evolve_stats_never_contains_the_key_value(tmp_path, monkeypatch):
     assert block["key_present"] is True
     # RFC-0017 A5: the whole response must be clean, not just the block.
     assert secret not in json.dumps(stats)
+
+
+# ---------------------------------------------------------------- RFC-0018
+def test_apply_config_rebuilds_the_client_and_is_idempotent_by_revision(tmp_path, monkeypatch):
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+    assert service.llm is None
+
+    assert service.apply_config(1, {"evolve_llm_base_url": "https://up.example/v1",
+                                    "evolve_llm_model": "vendor-small"}) is True
+    # `MemorySettings` is frozen: the service holds a NEW snapshot, the caller's
+    # object is untouched (that is what makes a revision atomic).
+    assert service.settings.evolve_llm_base_url == "https://up.example/v1"
+    assert service.settings.evolve_llm_model == "vendor-small"
+    assert service.llm is not None
+    # The stats view must reflect the new endpoint without a restart (A9).
+    block = service.handle_rpc("memory/admin_stats", {})["evolve"]
+    assert block["configured"] is True and block["base_url"] == "https://up.example/v1"
+    assert block["model_id"] == "vendor-small"
+
+    # A reconnect resends the same revision: nothing may be rebuilt.
+    assert service.apply_config(1, {"evolve_llm_base_url": "https://other.example/v1"}) is False
+    assert service.settings.evolve_llm_base_url == "https://up.example/v1"
+
+
+def test_apply_config_clears_the_client_when_the_endpoint_is_emptied(tmp_path):
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="https://up.example/v1",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True),
+        llm=object(),
+    )
+    assert service.llm is not None
+    assert service.apply_config(2, {"evolve_llm_base_url": ""}) is True
+    # Empty endpoint = no upstream: the four triggers fall back to pure rules,
+    # which is the documented behaviour, not an error.
+    assert service.llm is None
+    assert service.handle_rpc("memory/admin_stats", {})["evolve"]["configured"] is False
