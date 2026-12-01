@@ -1,80 +1,87 @@
 {
+  "module_id": "com.example.memory",
+  "instance_id": "main",
+  "version": "1.0.0",
+  "protocol": "vade/v1",
+  "role": "evolve",
+  "concurrency": "exclusive",
+  "priority": 0,
   "capabilities": {
     "tools": [
       {
+        "name": "remember",
         "description": "记住一条事实、偏好或结论；同一内容自动去重，不覆盖旧结论",
-        "idempotent": true,
         "input_schema": {
-          "additionalProperties": false,
+          "type": "object",
           "properties": {
-            "namespace": {
-              "default": "user:default",
-              "type": "string"
-            },
-            "scope": {
-              "default": "global",
+            "text": {
               "type": "string"
             },
             "tags": {
-              "default": [],
+              "type": "array",
               "items": {
                 "type": "string"
               },
-              "type": "array"
+              "default": []
             },
-            "text": {
-              "type": "string"
+            "scope": {
+              "type": "string",
+              "default": "global"
+            },
+            "namespace": {
+              "type": "string",
+              "default": "user:default"
             }
           },
           "required": [
             "text"
           ],
-          "type": "object"
+          "additionalProperties": false
         },
-        "name": "remember",
         "risk": "low",
-        "timeout_ms": 15000
+        "timeout_ms": 15000,
+        "idempotent": true
       },
       {
+        "name": "recall",
         "description": "按语义检索长期记忆；可选叠加当前会话层",
-        "idempotent": true,
         "input_schema": {
-          "additionalProperties": false,
+          "type": "object",
           "properties": {
-            "include_session": {
-              "default": false,
-              "type": "boolean"
-            },
-            "include_superseded": {
-              "default": false,
-              "type": "boolean"
-            },
-            "k": {
-              "default": 5,
-              "type": "integer"
-            },
-            "namespace": {
-              "default": "",
-              "type": "string"
-            },
             "query": {
               "type": "string"
+            },
+            "k": {
+              "type": "integer",
+              "default": 5
+            },
+            "namespace": {
+              "type": "string",
+              "default": ""
+            },
+            "include_session": {
+              "type": "boolean",
+              "default": false
+            },
+            "include_superseded": {
+              "type": "boolean",
+              "default": false
             }
           },
           "required": [
             "query"
           ],
-          "type": "object"
+          "additionalProperties": false
         },
-        "name": "recall",
         "risk": "low",
-        "timeout_ms": 15000
+        "timeout_ms": 15000,
+        "idempotent": true
       },
       {
+        "name": "forget",
         "description": "软删除一条记忆并写入归档；不可恢复（危险操作）",
-        "idempotent": false,
         "input_schema": {
-          "additionalProperties": false,
+          "type": "object",
           "properties": {
             "id": {
               "type": "string"
@@ -83,31 +90,36 @@
           "required": [
             "id"
           ],
-          "type": "object"
+          "additionalProperties": false
         },
-        "name": "forget",
         "risk": "high",
-        "timeout_ms": 10000
+        "timeout_ms": 10000,
+        "idempotent": false
       }
-    ]
+    ],
+    "config": {
+      "properties": {
+        "evolve_llm_base_url": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "evolve_llm_model": {
+          "type": "string",
+          "maxLength": 128
+        }
+      }
+    }
   },
-  "concurrency": "exclusive",
-  "display_name": "记忆模块",
-  "injects": [
-    "session_id"
-  ],
-  "instance_id": "main",
   "limits": {
     "max_concurrency": 1,
     "max_payload": 65519
   },
-  "module_id": "com.example.memory",
-  "priority": 0,
-  "protocol": "vade/v1",
-  "role": "evolve",
+  "display_name": "记忆模块",
   "subscriptions": [
     "session.turn",
     "session.closed"
   ],
-  "version": "1.0.0"
+  "injects": [
+    "session_id"
+  ]
 }

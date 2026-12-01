@@ -23,6 +23,7 @@ import inspect
 import json
 import logging
 import sys
+from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
 
 from . import tools as tools_module
@@ -180,6 +181,9 @@ class MemoryService:
         #: connection state without re-reading the environment.
         #: Without it, `handle_event` stays exactly M4a's TTL behaviour.
         self.evolve = evolve
+        self.llm = llm
+        #: RFC-0018: last `module/config` revision applied. 0 = none yet.
+        self.config_revision = 0
         self.rpc = RpcDispatcher(self.backend, self.settings, evolve=evolve, llm=llm)
         self.worker: EvolveWorker | None = None
         if evolve is not None and evolve.enabled:
@@ -198,6 +202,45 @@ class MemoryService:
                 propose=propose,
                 catalog=skill_catalog,
             )
+
+    def apply_config(self, revision: int, values: Mapping[str, Any]) -> bool:
+        """Apply one `module/config` revision (RFC-0018).
+
+        Idempotent by revision: core resends the same revision after a reconnect,
+        and re-applying it must not rebuild a working client. Only the keys the
+        manifest declared arrive here — core filtered everything else.
+
+        Returns `False` when nothing changed, which is not an error.
+        """
+        if revision <= self.config_revision:
+            return False
+        changed = False
+        settings = self.settings
+        base_url = values.get("evolve_llm_base_url")
+        model = values.get("evolve_llm_model")
+        updates: dict[str, Any] = {}
+        if isinstance(base_url, str) and base_url.strip() != (settings.evolve_llm_base_url or ""):
+            updates["evolve_llm_base_url"] = base_url.strip()
+        if isinstance(model, str) and model.strip() != (settings.evolve_llm_model or ""):
+            updates["evolve_llm_model"] = model.strip()
+        if updates:
+            # `MemorySettings` is frozen (one immutable snapshot per config), so
+            # a revision replaces it rather than mutating it in place.
+            settings = replace(settings, **updates)
+            self.settings = settings
+            changed = True
+        if changed:
+            # Rebuild the client against the new endpoint. `None` is legal: with
+            # no base_url the four triggers fall back to pure rules, which is the
+            # documented behaviour and better than keeping a dead client.
+            self.llm = build_evolve_llm(settings, self.evolve)
+            self.rpc.llm = self.llm
+            _log.info(
+                "config applied revision=%s changed=%s configured=%s",
+                revision, changed, bool(self.llm),
+            )
+        self.config_revision = revision
+        return changed
 
     def call_tool(
         self, name: str, args: Mapping[str, Any] | None = None, *, session_id: str | None = None
@@ -334,6 +377,15 @@ def _build_module_app(service: Any) -> Any:
             # the evolver depends on (M4a §三).
             payload["subscriptions"] = list(SUBSCRIPTIONS)
             payload["injects"] = ["session_id"]
+            # RFC-0018: declare the keys core may push at runtime. Without this
+            # declaration core sends nothing and the module keeps reading its
+            # environment — which is what every pre-RFC-0018 deployment does.
+            payload["capabilities"]["config"] = {
+                "properties": {
+                    "evolve_llm_base_url": {"type": "string", "maxLength": 512},
+                    "evolve_llm_model": {"type": "string", "maxLength": 128},
+                }
+            }
             return payload
 
     app = _App(
@@ -370,6 +422,11 @@ def _build_module_app(service: Any) -> Any:
                 lambda params, _method=method: service.handle_rpc(_method, params),
             )
         app.on_event(lambda topic, payload: service.handle_event_async(topic, payload))
+        # RFC-0018: only modules that declared `capabilities.config` get here.
+        if hasattr(app, "on_config"):
+            app.on_config(
+                lambda revision, values: service.apply_config(revision, values)
+            )
     return app
 
 
