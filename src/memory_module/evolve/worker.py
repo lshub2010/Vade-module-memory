@@ -59,6 +59,12 @@ class EvolveWorker:
         #: Per-session counters only — `turn_id`, state and tool tallies.
         self._counters: dict[str, list[dict[str, Any]]] = {}
 
+    def set_llm(self, llm: Any) -> None:
+        """Rebind every model consumer after a hot config change (RFC-0018)."""
+        self.pipeline.set_llm(llm)
+        if self.skillgen is not None:
+            self.skillgen.set_llm(llm)
+
     # ------------------------------------------------------------------ gate
     @property
     def enabled(self) -> bool:

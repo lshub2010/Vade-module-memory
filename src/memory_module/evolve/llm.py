@@ -144,6 +144,15 @@ class EvolveLLM:
         self.budget = budget or DailyBudget(settings.daily_token_budget, now)
         self._log = logger or _log
 
+    def set_call(self, call: LlmCallable | None) -> None:
+        """Rebind the upstream callable in place (RFC-0018 hot config).
+
+        A consumer holds one `EvolveLLM` for its whole lifetime so the daily
+        budget and timeout survive a rebind; replacing the object instead would
+        reset the budget and leave the old client alive.
+        """
+        self._call = call
+
     async def json_call(
         self,
         prompt: str,
