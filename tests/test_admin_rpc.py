@@ -398,3 +398,135 @@ def test_evolve_stats_never_contains_the_key_value(tmp_path, monkeypatch):
     assert block["key_present"] is True
     # RFC-0017 A5: the whole response must be clean, not just the block.
     assert secret not in json.dumps(stats)
+
+
+# ---------------------------------------------------------------- RFC-0018
+def test_apply_config_rebuilds_the_client_and_is_idempotent_by_revision(tmp_path, monkeypatch):
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+    assert service.llm is None
+
+    assert service.apply_config(1, {"evolve_llm_base_url": "https://up.example/v1",
+                                    "evolve_llm_model": "vendor-small"}) is True
+    # `MemorySettings` is frozen: the service holds a NEW snapshot, the caller's
+    # object is untouched (that is what makes a revision atomic).
+    assert service.settings.evolve_llm_base_url == "https://up.example/v1"
+    assert service.settings.evolve_llm_model == "vendor-small"
+    assert service.llm is not None
+    # The stats view must reflect the new endpoint without a restart (A9).
+    block = service.handle_rpc("memory/admin_stats", {})["evolve"]
+    assert block["configured"] is True and block["base_url"] == "https://up.example/v1"
+    assert block["model_id"] == "vendor-small"
+
+    # A reconnect resends the same revision *and* the same values: nothing may
+    # be rebuilt. (A different payload under the same revision is a restarted
+    # core, covered by `test_apply_config_accepts_a_restarted_cores_lower_revision`.)
+    assert service.apply_config(1, {"evolve_llm_base_url": "https://up.example/v1",
+                                    "evolve_llm_model": "vendor-small"}) is False
+    assert service.settings.evolve_llm_base_url == "https://up.example/v1"
+
+
+def test_apply_config_accepts_a_restarted_cores_lower_revision(tmp_path):
+    """RFC-0018: core's revision counter is in memory; the module's is not lost.
+
+    After a core restart the first `module/config` push is revision=1 again while
+    this process still holds revision=5. Using the revision alone as the guard
+    discarded that push and starved the module until core happened to count past
+    5 — a config that never lands. The payload disambiguates: a lower revision
+    with different values is a real change, the same values are a resend.
+    """
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+
+    assert service.apply_config(5, {"evolve_llm_base_url": "https://a.example/v1",
+                                    "evolve_llm_model": "vendor-a"}) is True
+    assert service.config_revision == 5
+    assert service.settings.evolve_llm_model == "vendor-a"
+
+    # Restarted core: revision=1, but a different endpoint/model. Must land.
+    restarted = {"evolve_llm_base_url": "https://b.example/v1", "evolve_llm_model": "vendor-b"}
+    assert service.apply_config(1, restarted) is True
+    assert service.settings.evolve_llm_base_url == "https://b.example/v1"
+    assert service.settings.evolve_llm_model == "vendor-b"
+
+    # ...and the resend of that same push is still an idempotent no-op.
+    assert service.apply_config(1, dict(restarted)) is False
+    assert service.settings.evolve_llm_model == "vendor-b"
+
+
+def test_apply_config_rebinds_the_worker_model_client(tmp_path, monkeypatch):
+    """A pushed endpoint must reach the worker, not only `admin_stats`.
+
+    `EvolvePipeline` froze the startup callable into each consumer's `EvolveLLM`
+    at construction. Rebuilding `service.llm` without rebinding them meant the
+    stats view said "configured" while `turn_review` / `session_close` still
+    degraded with `reason=no_llm` — seen, but not applied.
+    """
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="", evolve_llm_model="",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=None,
+    )
+    worker = service.worker
+    assert worker is not None
+    assert worker.pipeline.reviewer._llm._call is None
+    assert worker.pipeline.summarizer._llm._call is None
+
+    # No network: the rebuilt client is a sentinel we can follow by identity.
+    rebuilt = object()
+    monkeypatch.setattr("memory_module.server.build_evolve_llm", lambda *a, **kw: rebuilt)
+
+    assert service.apply_config(1, {
+        "evolve_llm_base_url": "https://up.example/v1",
+        "evolve_llm_model": "vendor-small",
+    }) is True
+
+    assert service.llm is rebuilt
+    assert worker.pipeline.reviewer._llm._call is rebuilt
+    assert worker.pipeline.summarizer._llm._call is rebuilt
+    assert worker.skillgen is not None and worker.skillgen._llm._call is rebuilt
+
+
+def test_apply_config_clears_the_client_when_the_endpoint_is_emptied(tmp_path):
+    from memory_module.evolve.config import EvolveSettings
+
+    settings = MemorySettings(
+        data_dir=tmp_path, embedding_dim=8, global_capacity=100,
+        session_capacity=50, session_inject_char_limit=4200, recall_token_limit=800,
+        evolve_llm_base_url="https://up.example/v1",
+    )
+    service = MemoryService(
+        settings, embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True),
+        llm=object(),
+    )
+    assert service.llm is not None
+    assert service.apply_config(2, {"evolve_llm_base_url": ""}) is True
+    # Empty endpoint = no upstream: the four triggers fall back to pure rules,
+    # which is the documented behaviour, not an error.
+    assert service.llm is None
+    assert service.worker is not None
+    # An emptied endpoint must reach the worker too — a stale client would keep
+    # calling a decommissioned upstream.
+    assert service.worker.pipeline.reviewer._llm._call is None
+    assert service.handle_rpc("memory/admin_stats", {})["evolve"]["configured"] is False
