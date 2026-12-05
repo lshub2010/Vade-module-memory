@@ -7,7 +7,7 @@ name = "memory-module"
 version = "1.0.0"
 description = "Vade memory module: two-layer storage, dedupe, recall, admin RPC"
 requires-python = ">=3.10"
-dependencies = ["vade-sdk==0.1.*"]
+dependencies = ["vade-sdk==0.2.*"]
 
 [project.optional-dependencies]
 core = ["vade-sdk[core]==0.1.*"]
