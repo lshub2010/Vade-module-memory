@@ -172,6 +172,9 @@ def test_lesson_requires_evidence_and_starts_unverified(tmp_path):
     assert stored.kind == "lesson"
     assert stored.verified_at is None
     assert stored.evidence is not None
+    recalled = service.call_tool("recall", {"query": "一条教训", "namespace": "agent:lessons"})["items"][0]
+    assert recalled["kind"] == "lesson" and recalled["evidence"] == lesson.evidence
+    assert recalled["verified_at"] is None
 
 
 def test_session_scope_needs_core_injection_and_rejects_namespace(tmp_path):

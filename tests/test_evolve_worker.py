@@ -261,3 +261,27 @@ def test_unsupported_topic_is_dropped_not_written(tmp_path):
     assert result["status"] == "ignored"
     assert backend.count() == 0
     backend.close()
+
+
+def test_local_correction_vetoes_proposal_even_when_core_reports_success(tmp_path):
+    backend = make_backend(tmp_path)
+    llm = FakeLLM(SKILL_JSON)
+    worker = make_worker(backend, llm=llm)
+    sid = new_ulid()
+    turns = [turn(sid, tool_names=["notes_list", "notes_count"]) for _ in range(3)]
+
+    async def run():
+        await worker.on_event("session.turn", turns[0])
+        reply = await worker.on_event(
+            "session.turn", {**turns[1], "user_text": "不对，应该按日期排列。"}
+        )
+        assert reply["negative_feedback"] is True
+        return await worker.on_event("session.closed", {"session_id": sid, "turns": turns})
+
+    try:
+        assert asyncio.run(run())["skill_proposal"] is None
+        assert turns[0]["negative"] is False
+        assert not llm.calls
+        assert not worker._counters and not worker.pipeline._negative_turns
+    finally:
+        backend.close()

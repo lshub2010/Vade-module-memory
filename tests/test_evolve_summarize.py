@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 
@@ -75,6 +76,15 @@ def turns(count: int, **extra):
     ]
 
 
+def observed_turns():
+    rows = turns(6)
+    rows[0]["tool_calls"] = [{
+        "tool": "notes_count", "ok": True,
+        "result_digest": "sha256:" + hashlib.sha256(b'{"count":3}').hexdigest(),
+    }]
+    return rows
+
+
 SUMMARY_OK = json.dumps(
     {
         "summary": "会话确定了部署方案：本地回环 + SQLite。",
@@ -85,11 +95,11 @@ SUMMARY_OK = json.dumps(
         ],
         "lessons": [
             {
-                "when": "部署失败",
-                "do": "先检查端口占用",
-                "pitfall": "只看最后一次日志",
-                "verify": "curl -fsS /healthz",
-                "evidence": {"turn_id": "T01", "tool": "shell__run", "claim": "exit 1"},
+                "when": "清点笔记",
+                "do": "先查看笔记数量",
+                "pitfall": "误认为没有结果",
+                "verify": "核对总数",
+                "evidence": {"turn_id": "T01", "tool": "notes_count", "claim": "共有三条笔记"},
                 "confidence": 0.99,
             }
         ],
@@ -125,8 +135,9 @@ def test_summary_goes_to_session_and_candidates_to_staging(tmp_path):
     summarizer = make_summarizer(backend, llm)
     sid = new_ulid()
 
+    rows = observed_turns()
     outcome = asyncio.run(
-        summarizer.on_session_close({"session_id": sid, "turns": turns(6), "closed_at": 1})
+        summarizer.on_session_close({"session_id": sid, "turns": rows, "closed_at": 1})
     )
 
     assert outcome.status == "ok"
@@ -248,7 +259,7 @@ def test_repeated_close_is_idempotent(tmp_path):
     llm = FakeLLM(SUMMARY_OK, SUMMARY_OK)
     summarizer = make_summarizer(backend, llm)
     sid = new_ulid()
-    payload = {"session_id": sid, "turns": turns(6), "closed_at": 1}
+    payload = {"session_id": sid, "turns": observed_turns(), "closed_at": 1}
 
     first = asyncio.run(summarizer.on_session_close(payload))
     second = asyncio.run(summarizer.on_session_close(payload))
