@@ -135,8 +135,8 @@ def estimate_tokens(text: str) -> int:
     """Cheap provider-independent estimate: ~4 characters per token.
 
     `recall` budgets in tokens (C-18 `memory.recall_token_limit`, default 800);
-    using a character approximation avoids shipping a tokenizer and errs high
-    for CJK, which is the safe direction for a cost cap.
+    this is the project accounting heuristic, not a provider tokenizer. Actual
+    usage can be higher, particularly for CJK text.
     """
     return max(1, math.ceil(len(text) / 4))
 
@@ -287,6 +287,9 @@ class MemoryTools:
         mem_id = _require_str(id, "id").strip()
         if not mem_id:
             raise ToolFailure("INVALID_ARGUMENT", "id must not be empty")
+        current = self.backend.get(mem_id)
+        if current is not None and current.layer == "session" and current.session_id != self._session.get():
+            raise ToolFailure("NOT_FOUND", "memory does not exist in this session")
         if not self.backend.delete(mem_id):
             raise ToolFailure("NOT_FOUND", f"memory {mem_id!r} does not exist or was already forgotten")
         return {"ok": True, "id": mem_id}
@@ -331,6 +334,8 @@ class MemoryTools:
                     "namespace": rec.namespace,
                     "confidence": round(float(rec.confidence), 3),
                     "score": round(float(rec.score), 3),
+                    **({"kind": rec.kind, "evidence": rec.evidence, "verified_at": rec.verified_at}
+                       if rec.kind == "lesson" else {}),
                 }
             )
             used += len(text)

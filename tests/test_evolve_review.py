@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 
@@ -77,6 +78,14 @@ def turn(session_id: str, index: int, user_text: str = "继续", **extra):
     return payload
 
 
+def observed_turn(sid, index):
+    call = {
+        "tool": "notes_count", "ok": True,
+        "result_digest": "sha256:" + hashlib.sha256(b'{"count":3}').hexdigest(),
+    }
+    return turn(sid, index, tool_calls=[call] if index % 5 == 0 else [])
+
+
 REVIEW_OK = json.dumps(
     {
         "candidates": [
@@ -87,11 +96,11 @@ REVIEW_OK = json.dumps(
             {"text": "第五条不应被写入", "kind": "fact", "importance": 3},
         ],
         "lesson": {
-            "when": "部署失败",
-            "do": "先检查端口占用",
-            "pitfall": "只看最后一次日志",
-            "verify": "curl -fsS /healthz",
-            "evidence": {"turn_id": "T05", "tool": "shell__run", "claim": "exit 1 then 0"},
+            "when": "清点笔记",
+            "do": "先查看笔记数量",
+            "pitfall": "误认为没有结果",
+            "verify": "核对总数",
+            "evidence": {"turn_id": "T05", "tool": "notes_count", "claim": "共有三条笔记"},
         },
         "summary_delta": "部署流程已经确定",
     },
@@ -171,7 +180,7 @@ def test_output_lands_in_staging_only_and_is_capped(tmp_path):
     async def run():
         outcomes = []
         for index in range(1, 6):
-            outcomes.append(await reviewer.on_turn(turn(sid, index)))
+            outcomes.append(await reviewer.on_turn(observed_turn(sid, index)))
         return outcomes[-1]
 
     outcome = asyncio.run(run())
@@ -250,7 +259,7 @@ def test_parse_failure_then_success_uses_the_retry(tmp_path):
     async def run():
         outcomes = []
         for index in range(1, 6):
-            outcomes.append(await reviewer.on_turn(turn(sid, index)))
+            outcomes.append(await reviewer.on_turn(observed_turn(sid, index)))
         return outcomes[-1]
 
     outcome = asyncio.run(run())
@@ -283,14 +292,14 @@ def test_timeout_degrades_without_raising(tmp_path, caplog):
 
 def test_repeated_review_output_is_deduplicated(tmp_path):
     backend = make_backend(tmp_path)
-    llm = FakeLLM(REVIEW_OK, REVIEW_OK)
+    llm = FakeLLM(REVIEW_OK, REVIEW_OK.replace("T05", "T10"))
     reviewer = make_reviewer(backend, llm)
     sid = new_ulid()
 
     async def run():
         second = None
         for index in range(1, 11):
-            second = await reviewer.on_turn(turn(sid, index))
+            second = await reviewer.on_turn(observed_turn(sid, index))
         return second
 
     outcome = asyncio.run(run())

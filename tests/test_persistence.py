@@ -204,18 +204,17 @@ def test_session_char_gate_is_memory_full_and_retryable(tmp_path):
     texts = [f"a{index}" + "x" * 38 for index in range(4)]
     first = service.call_tool("remember", {"text": texts[0], "scope": "session"}, session_id=session_id)
     service.call_tool("remember", {"text": texts[1], "scope": "session"}, session_id=session_id)
-    service.call_tool("remember", {"text": texts[2], "scope": "session"}, session_id=session_id)
-    assert service.backend.count(layer="session") == 3
-
+    # 80 + 40 crosses 100. Reject this write, not the next one.
+    assert service.backend.count(layer="session") == 2
     with pytest.raises(MemoryFailure) as exc:
-        service.call_tool("remember", {"text": texts[3], "scope": "session"}, session_id=session_id)
+        service.call_tool("remember", {"text": texts[2], "scope": "session"}, session_id=session_id)
     assert exc.value.code == "MEMORY_FULL"
-    assert service.backend.count(layer="session") == 3
+    assert service.backend.count(layer="session") == 2
 
-    service.call_tool("forget", {"id": first["id"]})
+    service.call_tool("forget", {"id": first["id"]}, session_id=session_id)
     fourth = service.call_tool("remember", {"text": texts[3], "scope": "session"}, session_id=session_id)
     assert fourth["deduped"] is False
-    assert service.backend.count(layer="session") == 3
+    assert service.backend.count(layer="session") == 2
     service.close()
 
 
@@ -322,3 +321,73 @@ def test_schema_has_no_transcript_columns(tmp_path):
     assert "transcript" not in columns
     assert {"id", "layer", "namespace", "session_id", "text", "tags", "content_hash"} <= columns
     service.close()
+
+
+def test_hard_character_cap_preserves_explicit_rows_and_dedupe(tmp_path):
+    service = MemoryService(settings_for(tmp_path), embedder=FakeEmbedding(dim=8))
+    sid = new_ulid()
+    try:
+        full = {"text": "文" * 4200, "scope": "session"}
+        first = service.call_tool("remember", full, session_id=sid)
+        again = service.call_tool("remember", full, session_id=sid)
+        assert again["deduped"] and again["id"] == first["id"]
+        with pytest.raises(MemoryFailure, match="MEMORY_FULL"):
+            service.call_tool("remember", {"text": "多", "scope": "session"}, session_id=sid)
+        assert [r.id for r in service.backend.read_session(sid)] == [first["id"]]
+        assert service.backend.count(include_deleted=True) == 1
+        assert service.backend.admin_stats()["archived_count"] == 0
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("protect_user", [True, False])
+def test_evolve_full_recovers_only_its_own_rows_in_this_turn(tmp_path, protect_user):
+    import asyncio
+    from memory_module.evolve.config import EvolveSettings
+    from memory_module.store import MemoryRecord
+    service = MemoryService(settings_for(tmp_path), embedder=FakeEmbedding(dim=8),
+                            evolve=EvolveSettings(enabled=True))
+    sid, other = new_ulid(), new_ulid()
+    db = service.backend
+    try:
+        before = db.put(MemoryRecord("", "session", "", sid, "旧" * 4200, source="user" if protect_user else "evolve",
+                                     embedding=[0.1] * 8))
+        untouched = db.put(MemoryRecord("", "session", "", other, "其他会话", source="evolve", embedding=[0.1] * 8))
+        result = asyncio.run(service.handle_event_async("session.turn", {
+            "session_id": sid, "turn_id": new_ulid(), "state": "completed", "user_text": "以后都用中文回答。",
+        }))["evolve"]
+        assert db.get(untouched)
+        assert result["written"] == int(not protect_user)
+        assert result["dropped"] == int(protect_user)
+        assert db.admin_stats()["archived_count"] == int(not protect_user)
+        if protect_user:
+            assert db.get(before) and db.count(include_deleted=True) == 2
+        else:
+            assert db.get(before) is None and db.get(before, include_deleted=True) is not None
+            new = db.read_session(sid)[0]
+            assert "用中文" in new.text
+            with pytest.raises(MemoryFailure, match="MEMORY_FULL"):
+                db.admin_restore(before, "reviewer")
+            db.admin_archive(new.id, "make room", "reviewer")
+            assert db.admin_restore(before, "reviewer")
+            assert db.read_session(sid)[0].id == before
+    finally:
+        service.close()
+
+
+def test_evolve_archive_rolled_back_on_failed_insert(tmp_path, monkeypatch):
+    from memory_module.store import MemoryRecord
+    db = SqliteBackend(settings_for(tmp_path, session_capacity=1))
+    sid = new_ulid()
+    try:
+        old = db.put(MemoryRecord("", "session", "", sid, "prior", source="evolve", embedding=[0.1] * 8))
+        def fail(*args):
+            raise MemoryFailure("OVERLOADED", "store unavailable")
+        monkeypatch.setattr(db, "_insert_locked", fail)
+        with pytest.raises(MemoryFailure, match="OVERLOADED"):
+            db.put_evolved(MemoryRecord("", "session", "", sid, "next", source="evolve", embedding=[0.1] * 8))
+        assert db.admin_stats()["archived_count"] == 0
+        assert db.read_session(sid)[0].id == old
+        assert db.all_vectors()[0] == [old]
+    finally:
+        db.close()
