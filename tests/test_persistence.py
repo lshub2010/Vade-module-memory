@@ -153,7 +153,8 @@ def test_session_closed_expires_seven_days_after_close(tmp_path):
 
 
 def test_quota_eviction_archives_the_lowest_scores(tmp_path):
-    settings = settings_for(tmp_path, global_capacity=5)
+    # This test measures eviction, so leave room for every retained row's metadata.
+    settings = settings_for(tmp_path, global_capacity=5, recall_token_limit=2000)
     service = MemoryService(settings, embedder=FakeEmbedding(dim=8), clock=Clock())
     ids = []
     for index in range(8):
@@ -237,7 +238,7 @@ def test_read_session_budget_and_recall_reaches_cut_items(tmp_path):
         session_inject_char_limit=200,  # injection budget: 6 x 30 chars
         session_write_char_limit=10_000,  # write budget: all 10 fit
         session_capacity=50,
-        recall_token_limit=800,
+        recall_token_limit=5000,  # recall must fit all 10 rows plus their metadata
     )
     service = MemoryService(settings, embedder=FakeEmbedding(dim=8), clock=Clock())
     session_id = new_ulid()
