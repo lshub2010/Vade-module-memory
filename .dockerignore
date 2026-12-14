@@ -1,11 +1,8 @@
-.git
-.github
-__pycache__
-*.py[cod]
-.pytest_cache
-.venv
-dist
-build
-data
-tests
-schema
+# No checkout history, local configuration, private keys, or runtime data.
+**
+!Dockerfile
+!pyproject.toml
+!manifest.json
+!src/memory_module/*.py
+!dist/container/*.whl
+!src/memory_module/evolve/*.py

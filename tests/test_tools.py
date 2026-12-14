@@ -130,11 +130,35 @@ def test_supersedes_keeps_both_rows_but_hides_old_from_default_recall(tmp_path):
         "recall", {"query": "端口配置", "k": 10, "include_superseded": True}
     )
     assert {item["id"] for item in with_history["items"]} == {old["id"], new["id"]}
+    by_id = {item["id"]: item for item in with_history["items"]}
+    assert by_id[old["id"]]["superseded_by"] == new["id"]
+    assert by_id[old["id"]]["status"] == "superseded"
+    assert by_id[new["id"]]["supersedes"] == [old["id"]]
+    assert by_id[new["id"]]["status"] == "active"
+    assert "supersedes" not in default["items"][0] and "status" not in default["items"][0]
 
     current, chain = service.backend.admin_get(new["id"])
     assert current.supersedes == old["id"]
     assert old["id"] in {item.id for item in chain}
     assert service.backend.get(old["id"]).superseded_by == new["id"]  # type: ignore[union-attr]
+
+
+def test_history_omits_pointers_to_rows_outside_the_visible_page(tmp_path):
+    service, _, _ = make_service(tmp_path, recall_token_limit=350)
+    try:
+        old = service.call_tool("remember", {"text": "旧分组" + "甲" * 260})["id"]
+        new = service.call_tool("remember", {"text": "新分组" + "乙" * 260})["id"]
+        service.backend.supersede(old, new)
+        for k in (1, 2):
+            result = service.call_tool("recall", {"query": "新分组", "k": k, "include_superseded": True})
+            only, = result["items"]
+            assert only["id"] in {old, new} and only["supersedes"] == []
+            assert "superseded_by" not in only
+            encoded = json.dumps(result, ensure_ascii=False)
+            assert (new if only["id"] == old else old) not in encoded
+            assert len(encoded.encode("utf-8")) <= 350
+    finally:
+        service.close()
 
 
 def test_lesson_requires_evidence_and_starts_unverified(tmp_path):
@@ -251,8 +275,75 @@ def test_recall_token_budget_clips_only_the_returned_copy(tmp_path):
     service.call_tool("remember", {"text": "记忆" * 100})
     result = service.call_tool("recall", {"query": "记忆", "k": 5})
     item = result["items"][0]
-    assert item["text"].endswith("…")
+    assert item["text"].startswith("记") and item["text"].endswith("…")
     assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 240
     stored = service.backend.get(item["id"])
     assert stored is not None and len(stored.text) == 200
     service.close()
+
+
+@pytest.mark.parametrize("limit", [32, 40])
+def test_recall_no_hit_when_metadata_alone_exceeds_budget(tmp_path, limit):
+    service, _, _ = make_service(tmp_path, recall_token_limit=limit)
+    mid = service.call_tool("remember", {"text": "短文本"})["id"]
+    result = service.call_tool("recall", {"query": "短文本"})
+    assert result == {"items": [], "count": 0}
+    assert service.backend.get(mid).hit_count == 0
+
+
+def test_recall_budgets_tags_escaping_and_skips_oversized_metadata(tmp_path):
+    service, _, embedder = make_service(tmp_path, recall_token_limit=320)
+    query = 'A"\\\n\t' * 100
+    first = service.call_tool("remember", {"text": query, "tags": [f"{i}" * 24 for i in range(8)]})
+    second = service.backend.put(MemoryRecord(
+        "", "global", "user:default", "", query + "!",
+        tags=["有空格", "审阅"], embedding=[-x for x in embedder.embed(query)],
+    ))
+    result = service.call_tool("recall", {"query": query})
+    assert result["count"] == 1
+    item = result["items"][0]
+    assert item["id"] == second and item["text"].endswith("…")
+    assert item["tags"] == ["有空格", "审阅"]
+    assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 320
+    assert service.backend.get(first["id"]).hit_count == 0
+    assert service.backend.get(second).hit_count == 1
+
+
+def test_recall_lessons_include_complete_evidence_or_are_skipped(tmp_path):
+    service, _, embedder = make_service(tmp_path, recall_token_limit=3200)
+    query = "检索有据可查的经验"
+    saved = {}
+    for i in range(5):
+        text = f"条件 {i}：\n" + "复核结果" * 97
+        evidence = {
+            "turn_id": new_ulid(), "tool": "review",
+            "result_digest": "sha256:" + str(i) * 64, "claim": "交叉复核" * 100,
+        }
+        mid = service.backend.put(MemoryRecord(
+            "", "global", "agent:lessons", "", text,
+            kind="lesson", evidence=evidence, embedding=embedder.embed(query),
+        ))
+        saved[mid] = text, evidence
+    result = service.call_tool("recall", {"query": query, "namespace": "agent:lessons"})
+    assert 0 < result["count"] == len(result["items"]) < len(saved)
+    assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 3200
+    returned = {row["id"] for row in result["items"]}
+    for row in result["items"]:
+        assert (row["text"], row["evidence"]) == saved[row["id"]]
+        assert row["kind"] == "lesson" and row["verified_at"] is None
+    for mid in saved:
+        assert service.backend.get(mid).hit_count == (1 if mid in returned else 0)
+
+
+def test_recall_utf8_budget_preserves_wire_envelope_and_storage(tmp_path):
+    service, _, _ = make_service(tmp_path, recall_token_limit=100_000)
+    for digit in "012":
+        service.call_tool("remember", {"text": "🌏" * 8191 + digit})
+    result = service.call_tool("recall", {"query": "🌏"})
+    assert result["count"] == 2
+    assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 60 * 1024
+    wire = {"jsonrpc": "2.0", "id": "f" * 32, "result": {"ok": True, "result": result, "duration_ms": 1}}
+    assert len(json.dumps(wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 65519
+    last = result["items"][-1]
+    assert last["text"].endswith("…")
+    assert len(service.backend.get(last["id"]).text) == 8192

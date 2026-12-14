@@ -34,9 +34,11 @@ from .evolve.config import EvolveSettings
 from .evolve.openai_compat import OpenAICompatLLM
 from .evolve.pipeline import EvolvePipeline
 from .evolve.revision_sync import KEY as REVISION_KEY, CloseRevisions
-from .evolve.session_policy import LIMITS as SESSION_LIMITS, SessionPolicy
+from .evolve.session_policy import BUDGET_LIMITS, LIMITS as SESSION_LIMITS, SessionPolicy, declared_limits
 from .evolve.skillgen import SkillGenerator
 from .evolve.worker import EvolveWorker
+from . import lesson_checks
+from .recall_policy import FIELDS as RECALL_FIELDS, RecallPolicy
 from .rpc import MEMORY_RPC_METHODS, RpcDispatcher, handle_event as dispatch_event
 from .settings import MemorySettings
 from .store import MemoryBackend, SqliteBackend, storage_session_id, wire_session_id
@@ -184,6 +186,8 @@ class MemoryService:
         #: connection state without re-reading the environment.
         #: Without it, `handle_event` stays exactly M4a's TTL behaviour.
         self.evolve = evolve
+        if isinstance(self.backend, SqliteBackend) and evolve is not None:
+            self.backend.configure_lessons(evolve.lesson_confidence_floor)
         self._core_evolve_enabled = True  # can only narrow the local opt-in
         self.llm = llm
         #: RFC-0018: last `module/config` revision applied. 0 = none yet.
@@ -408,6 +412,7 @@ def _adapt(
     *,
     service: MemoryService | None = None,
     name: str = "",
+    ready: Callable[[], bool] | None = None,
 ) -> Callable[..., Any]:
     """Translate `MemoryFailure` into the SDK's `ToolError` (same code).
 
@@ -418,6 +423,8 @@ def _adapt(
     from vade_sdk import ToolError
 
     def invoke(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if ready is not None and not ready():
+            raise ToolError("UNAVAILABLE", "waiting for the authenticated recall policy")
         if service is not None and name:
             try:
                 bound = inspect.signature(fn).bind(*args, **kwargs)
@@ -456,24 +463,81 @@ def _adapt(
     return sync_call
 
 
+def _supports_evolution() -> bool:
+    from vade_sdk import ModuleApp
+
+    # The 0.2 SDK range includes builds with on_event but no authorization
+    # lifecycle. Never substitute a bare event handler on those builds.
+    return all(callable(getattr(ModuleApp, name, None)) for name in (
+        "on_event", "on_config", "subscribe_events", "set_event_delivery_enabled", "propose_skill",
+        "_start_event_delivery", "_stop_event_delivery",
+    ))
+
+
+def _without_evolution(settings: EvolveSettings) -> EvolveSettings:
+    _log.warning("evolve disabled: SDK lacks authorized event delivery; memory tools remain available")
+    return replace(settings, enabled=False)
+
+
 def _build_module_app(service: Any) -> Any:
     from vade_sdk import ModuleApp, ToolSpec
 
+    supports_evolution = _supports_evolution()
+    if not supports_evolution and getattr(service, "worker", None) is not None:
+        service.worker = None
+        service.evolve = _without_evolution(service.evolve)
+        service._core_evolve_enabled = False
+        service.rpc.evolve = None
+        service.llm = service.rpc.llm = None
+
+    recall = None
+    authenticated_config = None
+    if os.getenv("MEMORY_RECALL_POLICY") == "1":
+        from vade_sdk import transport
+
+        recall = RecallPolicy(service)
+        authenticated_config = getattr(transport, "in_authenticated_config", None)
+        if not callable(authenticated_config) or not callable(getattr(ModuleApp, "on_config", None)):
+            authenticated_config = None
+            _log.warning("managed recall unavailable: SDK lacks authenticated config notifications")
+
     policy = None
-    if (os.getenv("MEMORY_EVOLVE_SESSION_POLICY") == "1"
-            and getattr(service, "worker", None) is not None
-            and isinstance(service.backend, SqliteBackend)):
+    policy_fields = {}
+    if supports_evolution and os.getenv("MEMORY_EVOLVE_SESSION_POLICY") == "1":
         from vade_sdk import transport
 
         live_config = getattr(transport, "in_live_config_grant", None)
         if callable(live_config):
-            policy = SessionPolicy(service.worker)
+            budgets = os.getenv("MEMORY_EVOLVE_BUDGET_POLICY") == "1"
+            if isinstance(service, _SchemaOnlyService) and EvolveSettings.from_env().enabled:
+                policy_fields = declared_limits(budgets=budgets)
+            elif getattr(service, "worker", None) is not None and isinstance(service.backend, SqliteBackend):
+                policy = SessionPolicy(service.worker, budgets=budgets)
+                policy_fields = policy.fields
 
     revisions = None
-    if os.getenv("MEMORY_EVOLVE_ACTIVE_REVISIONS") == "1":
+    if supports_evolution and os.getenv("MEMORY_EVOLVE_ACTIVE_REVISIONS") == "1":
         active = service.worker is not None if hasattr(service, "worker") else EvolveSettings.from_env().enabled
         if active:
             revisions = CloseRevisions()
+
+    # The result selector is a declaration of support, never a grant. Both functions
+    # must bind this exact authenticated payload, topic and current SDK task.
+    result_evidence = False
+    witnesses = None
+    if supports_evolution and os.getenv("MEMORY_EVOLVE_RESULT_EVIDENCE") == "1":
+        from vade_sdk import transport
+
+        live_event = getattr(transport, "in_live_event_grant", None)
+        event_peer = getattr(transport, "live_event_core_fingerprint", None)
+        settings = service.evolve if hasattr(service, "evolve") else EvolveSettings.from_env()
+        if (settings is not None and settings.enabled and callable(live_event)
+                and callable(event_peer) and not lesson_checks.REDACTED.intersection(settings.redact)):
+            if isinstance(service, _SchemaOnlyService):
+                result_evidence = True
+            elif service.worker is not None and isinstance(service.backend, SqliteBackend):
+                witnesses = service.backend.configure_lessons(settings.lesson_confidence_floor, collect=True)
+                result_evidence = True
 
     class _App(ModuleApp):
         async def dispatch_event(self, topic: str, payload: Any = None) -> Any:
@@ -485,11 +549,15 @@ def _build_module_app(service: Any) -> Any:
             return await super().dispatch_event(topic, payload)
 
         async def _stop_event_delivery(self) -> None:
+            if witnesses is not None:
+                witnesses.revoke()
             if policy is not None:
                 policy.revoke(disconnected=self._transport is None)
             if revisions is not None:
                 revisions.clear(disconnected=self._transport is None)
-            await super()._stop_event_delivery()
+            stop = getattr(super(), "_stop_event_delivery", None)
+            if callable(stop):
+                await stop()
 
         def _manifest_with(self, tools: Mapping[str, Any]) -> dict[str, Any]:
             payload = super()._manifest_with(tools)
@@ -509,14 +577,20 @@ def _build_module_app(service: Any) -> Any:
                     "nudge_interval": {"type": "integer", "minimum": 5, "maximum": 50},
                 }
             }
-            if policy is not None:
+            if policy_fields:
                 payload["capabilities"]["config"]["properties"].update(
-                    {name: dict(spec) for name, spec in SESSION_LIMITS.items()}
+                    {name: dict(spec) for name, spec in policy_fields.items()}
+                )
+            if recall is not None and authenticated_config is not None:
+                payload["capabilities"]["config"]["properties"].update(
+                    {name: dict(spec) for name, spec in RECALL_FIELDS.items()}
                 )
             if revisions is not None:
                 payload["capabilities"]["config"]["properties"][REVISION_KEY] = {
                     "type": "string", "maxLength": 4096,
                 }
+            if result_evidence:
+                payload["capabilities"]["config"]["properties"][lesson_checks.KEY] = {"type": "boolean"}
             return payload
 
     app = _App(
@@ -539,7 +613,9 @@ def _build_module_app(service: Any) -> Any:
         app.add_tool(
             ToolSpec(
                 name=name,
-                fn=_adapt(method, service=service, name=name),
+                fn=_adapt(method, service=service, name=name,
+                          ready=(lambda: recall.ready(getattr(app, "_transport", None)))
+                          if name == "recall" and recall is not None else None),
                 description=meta["description"],
                 risk=meta["risk"],
                 timeout_ms=meta["timeout_ms"],
@@ -557,13 +633,26 @@ def _build_module_app(service: Any) -> Any:
         worker = service.worker
         if worker is not None and worker.enabled:
             async def managed_event(topic: str, payload: Any) -> Any:
-                if not policy.ready:
+                if policy is not None and not policy.ready:
                     # No fresh authenticated policy on this grant. M4a's
                     # existing close bookkeeping must not depend on M4b.
                     return service.handle_event(topic, payload)
-                return await service.handle_event_async(topic, payload)
+                if (witnesses is not None and service._core_evolve_enabled and worker.enabled
+                        and topic in SUBSCRIPTIONS and isinstance(payload, Mapping)
+                        and app._granted_topics == frozenset(SUBSCRIPTIONS)
+                        and live_event(app, topic, payload)):
+                    peer = event_peer(app, topic, payload)
+                    if peer:
+                        data = service._event_for_storage(topic, payload)
+                        def still_granted() -> bool:
+                            return (service._core_evolve_enabled
+                                    and event_peer(app, topic, payload) == peer)
 
-            app.on_event(service.handle_event_async if policy is None else managed_event)
+                        with witnesses.delivery(peer, topic, data, still_granted=still_granted):
+                            return await service.handle_event_async(topic, payload)
+                return await service.handle_event_async(topic, lesson_checks.strip_digests(topic, payload))
+
+            app.on_event(managed_event)
             app.subscribe_events(
                 worker.topics(),
                 redact=worker.settings.redact,
@@ -578,8 +667,24 @@ def _build_module_app(service: Any) -> Any:
 
             async def configure(revision: int, values: Mapping[str, Any]) -> bool:
                 async with config_lock:
-                    if policy is not None and SESSION_LIMITS.keys() & values.keys():
-                        if values.keys() == SESSION_LIMITS.keys():
+                    if RECALL_FIELDS.keys() & values.keys():
+                        if values.keys() == RECALL_FIELDS.keys():
+                            if (recall is not None and authenticated_config is not None
+                                    and authenticated_config(app, revision, values)):
+                                return recall.receive(app._transport, revision, values)
+                            return False
+                        # Mixed snapshots never authorize any of their fields.
+                        # Still honor an ordinary revocation, even in bad input.
+                        if values.get("evolve_enabled") is not False:
+                            return False
+                        values = {"evolve_enabled": False}
+                    if not supports_evolution:
+                        # All declared config keys affect the optional worker.
+                        # Do not acknowledge, cache or activate unsupported config.
+                        return False
+                    reserved_limits = SESSION_LIMITS.keys() | BUDGET_LIMITS.keys()
+                    if reserved_limits & values.keys():
+                        if policy is not None and values.keys() == policy.fields.keys():
                             if (live_config(app) and service._core_evolve_enabled
                                     and app._granted_topics == frozenset(SUBSCRIPTIONS)):
                                 return policy.receive(revision, values)
@@ -589,7 +694,7 @@ def _build_module_app(service: Any) -> Any:
                         if REVISION_KEY in values and revisions is not None:
                             revisions.clear()
                         values = {k: v for k, v in values.items()
-                                  if k not in SESSION_LIMITS and k != REVISION_KEY}
+                                  if k not in reserved_limits and k != REVISION_KEY}
                         if not values:
                             return False
                     if REVISION_KEY in values:
@@ -601,6 +706,14 @@ def _build_module_app(service: Any) -> Any:
                         if revisions is not None:
                             revisions.clear()
                         values = {k: v for k, v in values.items() if k != REVISION_KEY}
+                        if not values:
+                            return False
+                    if lesson_checks.KEY in values:
+                        # Core applies its own selector per subscription. Never
+                        # cache its value or let a hot config create authority.
+                        if witnesses is not None and values[lesson_checks.KEY] is not True:
+                            witnesses.revoke()
+                        values = {k: v for k, v in values.items() if k != lesson_checks.KEY}
                         if not values:
                             return False
                     switch = values.get("evolve_enabled")
@@ -639,6 +752,9 @@ def _runtime_service() -> MemoryService:
     # The local opt-in is mandatory even when Core enables evolution.
     settings = MemorySettings.from_env()
     evolve = EvolveSettings.from_env()
+    if evolve.enabled and not _supports_evolution():
+        # Avoid even constructing a model client or worker on old SDKs.
+        evolve = _without_evolution(evolve)
     return build_service(settings, evolve=evolve, llm=build_evolve_llm(settings, evolve))
 
 

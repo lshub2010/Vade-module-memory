@@ -1,8 +1,8 @@
 """Join a proposed lesson to an observed result, never to model-authored proof.
 
 Only the current projection's locators are eligible. The model neither sees
-nor supplies the trusted digest. Today's C-06 sends args_digest only, so lack
-of result evidence must safely produce no lesson, even on a failed turn.
+nor supplies the trusted digest. A projection without granted result evidence
+must safely produce no lesson, even on a failed turn.
 """
 
 from __future__ import annotations

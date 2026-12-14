@@ -117,7 +117,7 @@ def test_unicode_and_json_escapes_are_charged_after_serialization(text):
             assert wire_bytes(expected) > limit
 
 
-@pytest.mark.parametrize("room, clipped", [(2, None), (3, "…"), (5, "…"), (6, "中…")])
+@pytest.mark.parametrize("room, clipped", [(2, None), (3, None), (5, None), (6, "中…")])
 def test_marker_cost_and_unicode_boundary(room, clipped):
     rows = [record(text="中文" * 10)]
     expected = result_for(rows)
@@ -136,7 +136,7 @@ def test_marker_cost_and_unicode_boundary(room, clipped):
 
 
 @pytest.mark.parametrize("metadata", ["evidence", "tags"])
-def test_oversized_metadata_preserves_rank_prefix_and_is_never_clipped(metadata):
+def test_oversized_metadata_is_skipped_and_never_clipped(metadata):
     first = record(text="first")
     if metadata == "evidence":
         first.kind = "lesson"
@@ -150,9 +150,9 @@ def test_oversized_metadata_preserves_rank_prefix_and_is_never_clipped(metadata)
     rows = [first, record(1, text="later row would fit")]
     before = deepcopy(first.to_dict())
     tools, backend = tools_for(rows, 800)
-    assert tools.recall("query") == {"items": [], "count": 0}
+    assert tools.recall("query") == result_for(rows[1:])
     assert first.to_dict() == before
-    assert backend.hits == []
+    assert backend.hits == [rows[1].id]
 
 
 @pytest.mark.parametrize("count", [10, 20])
@@ -169,7 +169,7 @@ def test_aggregate_budget_includes_separators_and_count_digits(count, delta):
     assert backend.hits == [rec.id for rec in kept]
 
 
-def test_clipped_lesson_keeps_evidence_and_persisted_rows(tmp_path):
+def test_skipped_lesson_keeps_evidence_and_persisted_rows(tmp_path):
     settings = MemorySettings(data_dir=tmp_path, embedding_dim=8, recall_token_limit=460)
     embedder = FakeEmbedding(dim=8)
     service = MemoryService(settings, embedder=embedder)
@@ -179,20 +179,17 @@ def test_clipped_lesson_keeps_evidence_and_persisted_rows(tmp_path):
     }
     try:
         first = record(text="中文教训" * 100, kind="lesson", evidence=evidence,
-                       tags=["review"], verified_at=123, embedding=embedder.embed("query"), created_at=2)
-        second = record(1, text="later", embedding=embedder.embed("query"), created_at=1)
+                       tags=["review"], embedding=embedder.embed("query"), created_at=2)
+        second = record(1, text="later", embedding=[-x for x in embedder.embed("query")], created_at=1)
         for rec in (first, second):
             service.backend.put(rec)
         before = deepcopy(service.backend.get(first.id).to_dict())
         result = service.call_tool("recall", {"query": "query", "k": 2})
-        assert result["count"] == 1 and result["items"][0]["id"] == first.id
-        item = result["items"][0]
-        assert item["text"].endswith("…") and item["text"] != first.text
-        assert item["evidence"] == evidence and item["verified_at"] == 123
-        assert item["tags"] == ["review"] and item["kind"] == "lesson"
+        assert result["count"] == 1 and result["items"][0]["id"] == second.id
+        assert result["items"][0]["text"] == second.text
         assert wire_bytes(result) <= settings.recall_token_limit
-        assert service.backend.get(first.id).hit_count == 1
-        assert service.backend.get(second.id).hit_count == 0
+        assert service.backend.get(first.id).hit_count == 0
+        assert service.backend.get(second.id).hit_count == 1
     finally:
         service.close()
     reopened = MemoryService(settings, embedder=embedder)
@@ -200,7 +197,7 @@ def test_clipped_lesson_keeps_evidence_and_persisted_rows(tmp_path):
         stored = reopened.backend.get(first.id)
         for field in ("text", "evidence", "tags", "kind", "verified_at"):
             assert getattr(stored, field) == before[field]
-        assert stored.hit_count == 1 and reopened.backend.get(second.id).hit_count == 0
+        assert stored.hit_count == 0 and reopened.backend.get(second.id).hit_count == 1
     finally:
         reopened.close()
 
@@ -219,3 +216,56 @@ def test_real_sdk_envelope_preserves_the_budgeted_result(tmp_path):
         assert wire_bytes(envelope["result"]) <= settings.recall_token_limit
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1, None])
+def test_real_four_part_lesson_is_atomic_including_evidence(delta):
+    from memory_module.evolve.lessons import lesson_row
+
+    observation = ("0" * 26, "list_jobs", "sha256:" + "a" * 64)
+    text, evidence = lesson_row({
+        "when": "检查任务", "do": "查看清单", "pitfall": "别把空清单当失败", "verify": "核对条数",
+        "evidence": {"turn_id": observation[0], "tool": observation[1], "claim": "没有待办"},
+    }, [observation])
+    row = record(text=text, kind="lesson", evidence=evidence, verified_at=123, tags=["复核"])
+    row.namespace = "agent:lessons"
+    full = result_for([row])
+    limit = MemorySettings().recall_token_limit if delta is None else wire_bytes(full) + delta
+    tools, backend = tools_for([row], limit)
+    expected = result_for([]) if delta == -1 else full
+    assert tools.recall("query") == expected
+    assert backend.hits == ([] if delta == -1 else [row.id])
+    assert tools._budget([row]) == (expected["items"], wire_bytes(expected))
+    assert wire_bytes(expected) <= limit
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_history_only_charges_visible_edges_and_rechecks_earlier_items(reverse):
+    old = record(text="甲")
+    new = record(1, text="乙", supersedes=old.id)
+    old.superseded_by = new.id
+    rows = [new, old] if reverse else [old, new]
+    full = result_for([old, new])
+    full["items"][0].update(status="superseded", supersedes=[], superseded_by=new.id)
+    full["items"][1].update(status="active", supersedes=[old.id])
+    if reverse:
+        full["items"].reverse()
+    single = result_for(rows[:1])
+    single["items"][0].update(status=full["items"][0]["status"], supersedes=[])
+    for limit, expected in (
+        (wire_bytes(single), single),
+        (wire_bytes(full) - 1, single),
+        (wire_bytes(full), full),
+    ):
+        tools, backend = tools_for(rows, limit)
+        assert tools.recall("query", include_superseded=True) == expected
+        assert tools._budget(rows, history=True) == (expected["items"], wire_bytes(expected))
+        assert backend.hits == [item["id"] for item in expected["items"]]
+
+
+def test_blank_prefix_and_marker_are_not_a_hit():
+    first, second = record(text=" " * 50 + "笔记"), record(1, text="ok")
+    limit = wire_bytes(result_for([second])) + 5
+    tools, backend = tools_for([first, second], limit)
+    assert tools.recall("query") == result_for([second])
+    assert backend.hits == [second.id]

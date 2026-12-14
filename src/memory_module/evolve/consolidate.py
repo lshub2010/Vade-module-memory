@@ -225,8 +225,8 @@ def _promote_lesson(
 ) -> tuple[str | None, bool]:
     """Write the lesson directly so confidence/verified_at are exact.
 
-    `staging_promote` forces importance 3.0 and clamps confidence to 0.9, and
-    has no way to express "unverified"; a lesson needs both. The row still
+    Use the mean confidence and lesson importance rather than the manual
+    promotion defaults. Initial promotion is always unverified. The row still
     passes through `MemoryBackend.put`, never SQL.
     """
     digest = content_hash("global", "", namespace, rep.text)

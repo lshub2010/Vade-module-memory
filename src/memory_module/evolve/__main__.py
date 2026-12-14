@@ -1,26 +1,29 @@
-"""`python -m memory_module.evolve consolidate` — the manual consolidation entry.
+"""Local-only consolidation and lesson verification entry points.
 
 M4b §四 lists three ways consolidate runs: daily 03:00, startup catch-up, and
 this CLI. The CLI is the one an operator can run after changing quotas or to
 drain a backlog without waiting for 03:00, so it prints the stats as one JSON
 object and exits non-zero only on a real failure (not on "disabled").
 
-It opens the same SQLite file as the running module, which is safe because the
-module is declared `concurrency=exclusive`: there is no second writer.
+Stop the live module before local maintenance: it holds a memory index which
+would not automatically see changes made by a separate CLI process.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from .config import EvolveSettings
 from .consolidate import consolidate
 from ..embed import LocalHashEmbedding, OpenAIEmbeddingClient
+from ..errors import MemoryFailure
+from ..lesson_checks import REDACTED, verify_local
 from ..settings import MemorySettings
-from ..store import SqliteBackend
+from ..store import SqliteBackend, ULID_RE, storage_session_id
 
 __all__ = ["main"]
 
@@ -44,10 +47,30 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--kind", default="manual", choices=["manual", "startup", "daily"],
                      help="recorded in consolidate_run.kind")
     run.add_argument("--json", action="store_true", help="print machine-readable stats")
+    verify = sub.add_parser("verify-lesson", allow_abbrev=False,
+                            help="review two independent observations offline; no tools or networking")
+    verify.add_argument("--id", required=True, help="active global lesson ID")
+    verify.add_argument("--session-id", required=True, help="original authorized Core session ID")
+    verify.add_argument("--confirm", help="exact confirmation token from the reviewed preview")
     args = parser.parse_args(argv)
 
     memory = MemorySettings.from_env()
     evolve = EvolveSettings.from_env()
+    if args.command == "verify-lesson":
+        if (not evolve.enabled or os.getenv("MEMORY_EVOLVE_RESULT_EVIDENCE") != "1"
+                or REDACTED.intersection(evolve.redact)):
+            print("lesson verification disabled by local evidence policy", file=sys.stderr)
+            return 2
+        try:
+            if not ULID_RE.fullmatch(args.id):
+                raise MemoryFailure("INVALID_ARGUMENT", "expected a lesson ID")
+            result = verify_local(memory.db_path, args.id, storage_session_id(args.session_id), args.confirm)
+        except MemoryFailure as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        # Escape even non-ASCII control characters from the proposed text.
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
     if not evolve.enabled:
         # A disabled evolver must not touch the database: this is the same rule
         # as the event path, not a CLI exception.

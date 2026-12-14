@@ -155,7 +155,6 @@ def test_pure_python_vector_path_matches_the_numpy_path(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------- server
-pytest.importorskip("vade_sdk")
 
 
 def make_service(tmp_path):
@@ -163,7 +162,7 @@ def make_service(tmp_path):
     return MemoryService(settings, embedder=FakeEmbedding(dim=8))
 
 
-def test_committed_manifest_matches_the_built_app(tmp_path):
+def test_committed_manifest_matches_the_built_app(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     committed = json.loads((MODULE_ROOT / "manifest.json").read_text(encoding="utf-8"))
@@ -187,7 +186,7 @@ def test_committed_manifest_matches_the_built_app(tmp_path):
     service.close()
 
 
-def test_forget_is_high_and_remember_has_no_session_id_field(tmp_path):
+def test_forget_is_high_and_remember_has_no_session_id_field(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     remember = app.tool("remember").input_schema
@@ -198,7 +197,7 @@ def test_forget_is_high_and_remember_has_no_session_id_field(tmp_path):
     service.close()
 
 
-async def test_sdk_rejects_a_forged_session_id_argument(tmp_path):
+async def test_sdk_rejects_a_forged_session_id_argument(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     envelope = await app.call_tool(
@@ -210,7 +209,7 @@ async def test_sdk_rejects_a_forged_session_id_argument(tmp_path):
     service.close()
 
 
-async def test_sdk_registers_private_rpc_and_passes_context_session(tmp_path):
+async def test_sdk_registers_private_rpc_and_passes_context_session(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     session_id = new_ulid()
@@ -229,7 +228,7 @@ async def test_sdk_registers_private_rpc_and_passes_context_session(tmp_path):
     service.close()
 
 
-async def test_sdk_private_rpc_session_isolation_and_admin_lifecycle(tmp_path):
+async def test_sdk_private_rpc_session_isolation_and_admin_lifecycle(tmp_path, sdk):
     """Exercise all seven registrations through the real SDK dispatch surface."""
     service = make_service(tmp_path)
     try:
@@ -265,7 +264,7 @@ async def test_sdk_private_rpc_session_isolation_and_admin_lifecycle(tmp_path):
         service.close()
 
 
-async def test_sdk_private_rpc_unknown_is_not_found(tmp_path):
+async def test_sdk_private_rpc_unknown_is_not_found(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     from vade_sdk import ToolError
@@ -279,7 +278,7 @@ async def test_sdk_private_rpc_unknown_is_not_found(tmp_path):
     service.close()
 
 
-async def test_sdk_tool_error_keeps_not_found(tmp_path):
+async def test_sdk_tool_error_keeps_not_found(tmp_path, sdk):
     service = make_service(tmp_path)
     app = build_app(service)
     envelope = await app.call_tool("forget", {"id": "01J00000000000000000000000"})
@@ -336,7 +335,7 @@ def test_startup_dimension_mismatch_is_a_readable_cli_error(tmp_path):
     assert "Traceback" not in completed.stderr
 
 
-async def test_core_hex_session_roundtrip_over_sdk_and_private_dispatch(tmp_path):
+async def test_core_hex_session_roundtrip_over_sdk_and_private_dispatch(tmp_path, sdk):
     import uuid
     from memory_module.store import storage_session_id, wire_session_id, ULID_RE
     from vade_sdk.transport import Client

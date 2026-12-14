@@ -32,9 +32,11 @@ import time
 from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Protocol, Sequence
 
+from . import lesson_checks
 from .embed import EmbeddingError, check_vector
 from .errors import MemoryFailure, StartupError
 from .settings import MemorySettings
@@ -74,7 +76,19 @@ MAX_TAG_CHARS = 32
 MAX_REASON_CHARS = 300
 #: C-12 `Evidence` required keys; a lesson without a locatable turn is not a
 #: lesson, it is an opinion.
-_EVIDENCE_KEYS = ("turn_id", "tool", "result_digest", "claim")
+_EVIDENCE_LIMITS = {"turn_id": 128, "tool": 128, "result_digest": 256, "claim": 1024}
+
+
+def _check_evidence(kind: str, evidence: Any) -> None:
+    if evidence is None and kind != "lesson":
+        return
+    if not isinstance(evidence, dict) or evidence.keys() != _EVIDENCE_LIMITS.keys():
+        raise MemoryFailure("INVALID_ARGUMENT", "evidence requires exactly turn_id, tool, result_digest, claim")
+    for key, limit in _EVIDENCE_LIMITS.items():
+        value = evidence[key]
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise MemoryFailure("INVALID_ARGUMENT", f"evidence.{key} must contain 1 to {limit} characters")
+
 
 ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
@@ -409,6 +423,8 @@ class SqliteBackend:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._evolve_ceiling: int | None = None
+        self._lesson_ceiling = 0.6
+        self._lesson_witnesses: lesson_checks.ResultWitnesses | None = None
         self._conn = sqlite3.connect(
             str(self.path), check_same_thread=False, isolation_level=None, timeout=30.0
         )
@@ -430,6 +446,15 @@ class SqliteBackend:
             raise
 
     # ------------------------------------------------------------------ setup
+    def configure_lessons(self, ceiling: float, *, collect: bool = False) -> lesson_checks.ResultWitnesses | None:
+        """Narrow initial confidence; a fresh grant never inherits join keys."""
+        with self._lock:
+            self._lesson_ceiling = min(self._lesson_ceiling, ceiling)
+            if self._lesson_witnesses is not None:
+                self._lesson_witnesses.revoke()
+            self._lesson_witnesses = lesson_checks.ResultWitnesses() if collect else None
+            return self._lesson_witnesses
+
     def _init_schema(self) -> None:
         self._conn.executescript(
             """
@@ -699,21 +724,9 @@ class SqliteBackend:
             raise MemoryFailure("INVALID_ARGUMENT", "text must be a non-empty string")
         if len(rec.text) > MAX_TEXT_CHARS:
             raise MemoryFailure("PAYLOAD_TOO_LARGE", f"text exceeds {MAX_TEXT_CHARS} characters")
-        if rec.kind == "lesson" and not rec.evidence:
-            raise MemoryFailure("INVALID_ARGUMENT", "kind=lesson requires non-empty evidence")
-        if rec.evidence is not None and not isinstance(rec.evidence, dict):
-            raise MemoryFailure("INVALID_ARGUMENT", "evidence must be an object")
-        if rec.evidence is not None:
-            # C-12 `Evidence` is closed and requires all four keys. Checking only
-            # "a non-empty dict" let `{"foo": 1}` into the table and then fail
-            # schema validation on the admin page — the row existed but was
-            # unrepresentable.
-            missing = [key for key in _EVIDENCE_KEYS if not str(rec.evidence.get(key) or "").strip()]
-            if missing:
-                raise MemoryFailure(
-                    "INVALID_ARGUMENT",
-                    f"evidence must carry non-empty {', '.join(_EVIDENCE_KEYS)}; missing {', '.join(missing)}",
-                )
+        _check_evidence(rec.kind, rec.evidence)
+        if rec.kind == "lesson" and rec.verified_at is not None:
+            raise MemoryFailure("INVALID_ARGUMENT", "lesson verification requires local evidence review")
         if not (1.0 <= float(rec.importance) <= 5.0):
             raise MemoryFailure("INVALID_ARGUMENT", "importance must be within [1, 5]")
         if not (0.0 <= float(rec.confidence) <= 1.0):
@@ -739,6 +752,8 @@ class SqliteBackend:
                 raise MemoryFailure("INVALID_ARGUMENT", "session records require a core-injected ULID session_id")
         if rec.id and not ULID_RE.match(rec.id):
             raise MemoryFailure("INVALID_ARGUMENT", "id must be a ULID")
+        if rec.kind == "lesson" and rec.verified_at is None:
+            rec.confidence = min(rec.confidence, self._lesson_ceiling)
         return rec
 
     def put(self, rec: MemoryRecord, vec: Sequence[float] | None = None) -> str:
@@ -968,7 +983,8 @@ class SqliteBackend:
                 if value is None:
                     continue
                 ranked.append(replace(rec, score=float(value)))
-            ranked.sort(key=lambda rec: (-rec.score, -int(rec.created_at), rec.id))
+            # At equal similarity a lesson cannot crowd out a fact (D81).
+            ranked.sort(key=lambda rec: (-rec.score, rec.kind == "lesson", -int(rec.created_at), rec.id))
             return ranked[: max(0, int(k))]
 
     # ---------------------------------------------------------------- delete
@@ -980,6 +996,8 @@ class SqliteBackend:
             return None
         rec = _row_to_record(row)
         rec.deleted_at = now
+        if rec.kind == "lesson" and rec.namespace == lesson_checks.NAMESPACE:
+            lesson_checks.discard(self._conn, rec.text, rec.evidence)
         self._conn.execute("UPDATE memories SET deleted_at=? WHERE id=?", (now, mem_id))
         payload = json.dumps(rec.to_dict(), ensure_ascii=False)
         self._conn.execute(
@@ -1079,6 +1097,9 @@ class SqliteBackend:
         staging_only = layer == "staging" or status == "staging"
         with self._lock:
             if staging_only:
+                if layer == "session":
+                    # Candidates target the global layer, never a session.
+                    return [], None
                 items = self._admin_list_staging(namespace, t_from, t_to, q, limit, offset)
                 more = len(items) > int(limit)
                 items = items[: int(limit)]
@@ -1295,14 +1316,34 @@ class SqliteBackend:
             )
 
         with self._lock:
-            if any(matches(row) for row in self._records.values()):
-                return False
-            body = content_hash("staging", "", namespace, text)
-            for row in self.staging_list(namespace):
-                if matches(row) or (row.kind == "lesson" and row.content_hash == body):
+            witness = None
+            if self._lesson_witnesses is not None:
+                witness = self._lesson_witnesses.resolve(session_id, evidence)
+                if witness is None or namespace != lesson_checks.NAMESPACE:
                     return False
+            for row in chain(self._records.values(), self.staging_list(namespace)):
+                if matches(row):
+                    return False
+                if row.kind != "lesson" or row.namespace != namespace:
+                    continue
+                if normalize_text(row.text) != normalize_text(text):
+                    continue
+                # An independently observed result may corroborate the *same*
+                # lesson, never a paraphrase, different claim, or another tool.
+                # Neither this path nor consolidation can mark it verified.
+                if (witness is not None and row.text == text and row.evidence
+                        and row.evidence.get("claim") == evidence["claim"]
+                        and row.evidence.get("tool") == evidence["tool"]
+                        and not getattr(row, "superseded_by", None)
+                        and getattr(row, "verified_at", None) is None):
+                    with self._tx():
+                        lesson_checks.add_witness(
+                            self._conn, witness, text, row.evidence, first=False,
+                        )
+                return False
             self.staging_put(
-                text, namespace, session_id, embedding, confidence, kind="lesson", evidence=evidence
+                text, namespace, session_id, embedding, confidence, kind="lesson",
+                evidence=evidence,
             )
             return True
 
@@ -1325,22 +1366,11 @@ class SqliteBackend:
             raise MemoryFailure("INVALID_ARGUMENT", "namespace violates ^[a-z0-9][a-z0-9:_-]{0,63}$")
         if kind not in KINDS:
             raise MemoryFailure("INVALID_ARGUMENT", f"kind must be one of {list(KINDS)}")
-        if kind == "lesson" and not evidence:
-            raise MemoryFailure("INVALID_ARGUMENT", "kind=lesson requires non-empty evidence")
-        if evidence is not None and not isinstance(evidence, dict):
-            raise MemoryFailure("INVALID_ARGUMENT", "evidence must be an object")
-        if evidence is not None:
-            # Same C-12 `Evidence` shape as a live row: a staging lesson that
-            # would fail contract validation must be rejected here, not promoted
-            # into an unrepresentable global row.
-            missing = [key for key in _EVIDENCE_KEYS if not str(evidence.get(key) or "").strip()]
-            if missing:
-                raise MemoryFailure(
-                    "INVALID_ARGUMENT",
-                    f"evidence must carry non-empty {', '.join(_EVIDENCE_KEYS)}; missing {', '.join(missing)}",
-                )
+        _check_evidence(kind, evidence)
         if not (0.0 <= float(confidence) <= 1.0):
             raise MemoryFailure("INVALID_ARGUMENT", "confidence must be within [0, 1]")
+        if kind == "lesson":
+            confidence = min(confidence, self._lesson_ceiling)
         if embedding is not None:
             try:
                 embedding = check_vector(embedding, self.dim, where="staging embedding")
@@ -1376,6 +1406,13 @@ class SqliteBackend:
                 return existing.id
             new_id = new_ulid()
             with self._tx():
+                if kind == "lesson" and self._lesson_witnesses is not None:
+                    observed = self._lesson_witnesses.resolve(session_id, evidence or {})
+                    if (namespace != lesson_checks.NAMESPACE or observed is None
+                            or not lesson_checks.add_witness(
+                                self._conn, observed, text, evidence or {}, first=True,
+                            )):
+                        raise MemoryFailure("PERMISSION_DENIED", "lesson observation is not eligible")
                 self._conn.execute(
                     "INSERT INTO staging(id,text,namespace,kind,evidence,content_hash,seen_sessions,"
                     "embedding,confidence,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1425,7 +1462,8 @@ class SqliteBackend:
                 tags=[],
                 content_hash=content_hash("global", "", staging.namespace, staging.text),
                 importance=importance,
-                confidence=min(0.9, float(staging.confidence or 0.6)),
+                confidence=(min(self._lesson_ceiling, float(staging.confidence))
+                            if staging.kind == "lesson" else min(0.9, float(staging.confidence or 0.6))),
                 source="evolve",
                 kind=staging.kind,
                 evidence=staging.evidence,
@@ -1803,9 +1841,15 @@ def _decode_cursor(cursor: str | None) -> int:
     if cursor is None or cursor == "":
         return 0
     try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        if not isinstance(cursor, str) or len(cursor) > 128:
+            raise ValueError
+        raw = base64.b64decode(cursor.encode("ascii"), altchars=b"-_", validate=True)
         payload = json.loads(raw.decode("utf-8"))
-        offset = int(payload.get("o", 0))
+        if not isinstance(payload, dict) or set(payload) != {"o"}:
+            raise ValueError
+        offset = payload["o"]
+        if type(offset) is not int or offset > 2**63 - 1:
+            raise ValueError
     except Exception:
         raise MemoryFailure("INVALID_ARGUMENT", "cursor is not a memory admin cursor") from None
     if offset < 0:

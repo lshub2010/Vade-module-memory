@@ -2,7 +2,7 @@
 
 Core-dependent assertions use the real serializer, adapter and loop methods
 when the sibling Core is on PYTHONPATH. A trusted result digest is explicitly a
-*fixture* for a possible future contract; current C-06 is tested separately.
+*fixture* for ordinary review; the default C-06 projection is tested separately.
 """
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ async def test_ac66_one_lesson_for_one_observed_failure(service, signal, promote
     assert all(token in found["text"] for token in ("清点笔记", "确认笔记本", "注意：", "验证："))
 
 
-async def test_c06_current_core_cannot_supply_the_result_digest(service):
+async def test_c06_default_projection_does_not_supply_a_result_digest(service):
     transcript = pytest.importorskip("vade.events.transcript")
     provider = Provider(propose_lesson=True)
     store = service(provider)
