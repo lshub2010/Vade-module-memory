@@ -2,7 +2,6 @@
 import asyncio
 
 import pytest
-from vade_sdk import transport
 
 from memory_module.embed import FakeEmbedding
 from memory_module.errors import MemoryFailure
@@ -11,6 +10,8 @@ from memory_module.evolve.session_policy import LIMITS
 from memory_module.server import MemoryService, SUBSCRIPTIONS, build_app
 from memory_module.settings import MemorySettings
 from memory_module.store import MemoryRecord, new_ulid
+
+transport = pytest.importorskip("vade_sdk.transport")
 
 
 @pytest.fixture
@@ -201,3 +202,82 @@ async def test_mixed_envelope_cannot_make_an_ac25_hint_valid(service, monkeypatc
     _, link = module(service)
     await send(link, 1, {**PAIR, KEY: "{}"})
     assert not received and effective(service) == (6, 4200)
+
+
+FIVE = {**PAIR, "daily_llm_budget": 125, "daily_budget_skills": 2, "session_budget_skills": 0}
+
+
+@pytest.mark.parametrize("session,budget", [(False, False), (False, True), (True, False), (True, True)])
+def test_worker_and_offline_cli_agree_on_opt_ins(service, monkeypatch, capsys, session, budget):
+    import json
+    from memory_module.server import main
+
+    monkeypatch.setenv("MEMORY_EVOLVE_ENABLED", "1")
+    monkeypatch.setenv("MEMORY_EVOLVE_SESSION_POLICY", str(int(session)))
+    monkeypatch.setenv("MEMORY_EVOLVE_BUDGET_POLICY", str(int(budget)))
+    app = build_app(service)
+    assert main(["--check"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    props = app.manifest()["capabilities"]["config"]["properties"]
+    assert printed["capabilities"]["config"]["properties"] == props
+    capable = hasattr(transport, "in_live_config_grant") and getattr(service, "worker", None) is not None
+    want = FIVE.keys() if budget else PAIR.keys()
+    assert props.keys() & FIVE.keys() == (want if session and capable else set())
+
+
+async def test_extended_policy_needs_one_live_snapshot_and_keeps_spend_on_reconnect(service, monkeypatch):
+    monkeypatch.setenv("MEMORY_EVOLVE_BUDGET_POLICY", "1")
+    app, link = module(service)
+    worker = service.worker
+    ledger = worker.pipeline.token_budget
+    skills = worker.skillgen.budget
+    assert ledger.try_spend(26)
+    skills.spend("s")
+    await app.dispatch_config(1, FIVE)
+    await send(link, 2, PAIR)
+    await send(link, 3, dict(FIVE, daily_budget_skills=False))
+    await send(link, 4, dict(FIVE, nudge_interval=12))
+    assert not service.config_values.keys() & FIVE.keys()
+    assert effective(service) == (6, 4200) and ledger.limit == 200000 and skills.session_limit == 1
+    await send(link, 5, FIVE)
+    assert effective(service) == (8, 600) and ledger.remaining() == 99
+    assert skills.session_limit == 0 and skills.daily_limit == 2 and skills._daily == 1
+    await send(link, 4, dict(FIVE, daily_llm_budget=10))
+    await send(link, 5, dict(FIVE, daily_llm_budget=11))
+    await send(link, 6, {"nudge_interval": 15})
+    assert ledger.limit == 125 and skills._sessions == {"s": 1}
+    await send(link, 7, dict(FIVE, evolve_enabled=False))
+    assert not app._granted_topics
+    app._transport = None
+    await app._stop_event_delivery()
+    app._transport = new = transport.Client(app, "", None, None)
+    app._granted_topics = frozenset(SUBSCRIPTIONS)
+    service.apply_config(1, {"evolve_enabled": True})
+    await send(link, 8, dict(FIVE, daily_llm_budget=10))
+    await send(new, 1, dict(FIVE, daily_llm_budget=0, daily_budget_skills=20, session_budget_skills=3))
+    assert ledger is worker.pipeline.token_budget and ledger.remaining() == 99
+    assert skills is worker.skillgen.budget and skills.session_limit == 0 and skills.daily_limit == 2
+    await send(new, 2, dict(FIVE, daily_llm_budget=15, daily_budget_skills=0))
+    assert ledger.remaining() == 0 and ledger.spent == 26 and skills._daily == 1
+    assert not skills.allow("other") and not ledger.try_spend(1)
+
+
+@pytest.mark.parametrize("denied", ["old-link", "wrong-generation", "partial", "revoked", "draining"])
+async def test_budget_snapshot_fails_closed_with_stale_or_partial_grant(service, monkeypatch, denied):
+    monkeypatch.setenv("MEMORY_EVOLVE_BUDGET_POLICY", "1")
+    app, link = module(service)
+    queue(link, 2, FIVE)
+    if denied == "old-link":
+        app._transport = transport.Client(app, "", None, None)
+    elif denied == "wrong-generation":
+        app._subscription_generation += 1
+    elif denied == "partial":
+        app._granted_topics = frozenset({"session.closed"})
+    elif denied == "revoked":
+        await app._stop_event_delivery()
+    elif denied == "draining":
+        app.begin_drain(10)
+    await asyncio.gather(*link._tasks)
+    assert effective(service) == (6, 4200)
+    assert service.worker.pipeline.token_budget.limit == 200000
+    assert service.worker.skillgen.budget.session_limit == 1 and not service.config_values

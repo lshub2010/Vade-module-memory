@@ -56,7 +56,7 @@ def test_one_use_expiry_revocation_and_fresh_link():
     assert hint.receive(1, "{}")
 
 
-def test_memory_requires_both_opt_ins_and_existing_authorization(tmp_path, monkeypatch):
+def test_memory_requires_both_opt_ins_and_existing_authorization(tmp_path, monkeypatch, event_sdk):
     async def scenario(local, revisions, granted):
         if revisions:
             monkeypatch.setenv("MEMORY_EVOLVE_ACTIVE_REVISIONS", "1")

@@ -22,11 +22,11 @@ from typing import Any, Iterator, Sequence
 from .embed import EmbeddingError
 from .errors import MemoryFailure
 from .settings import MemorySettings
+from .wire import MAX_RESULT_BYTES
 from .store import (
     KINDS,
     MAX_TAG_CHARS,
     MAX_TAGS,
-    MAX_TEXT_BYTES,
     MAX_TEXT_CHARS,
     NAMESPACE_RE,
     ULID_RE,
@@ -254,7 +254,9 @@ class MemoryTools:
         include_superseded: bool = False,
     ) -> dict[str, Any]:
         body = validate_text(query, field="query")
-        limit = _require_int(k, "k", 1, min(20, self.settings.recall_k_max))
+        # A valid k (including the public default of 5) remains useful under
+        # a lower runtime ceiling. Invalid API inputs still fail before search.
+        limit = min(_require_int(k, "k", 1, 20), self.settings.recall_k_max)
         ns = validate_namespace(namespace, allow_empty=True)
         with_session = _require_bool(include_session, "include_session")
         with_superseded = _require_bool(include_superseded, "include_superseded")
@@ -278,7 +280,7 @@ class MemoryTools:
             include_session=session_id,
             include_superseded=with_superseded,
         )
-        items, used = self._budget(records)
+        items, _ = self._budget(records, history=with_superseded)
         if items:
             self.backend.record_hits([item["id"] for item in items])
         return {"items": items, "count": len(items)}
@@ -311,24 +313,24 @@ class MemoryTools:
             )
         return [float(value) for value in vec]
 
-    def _budget(self, records: Sequence[MemoryRecord]) -> tuple[list[dict[str, Any]], int]:
-        """Budget Core's complete result JSON; clip only returned text copies.
+    def _budget(
+        self, records: Sequence[MemoryRecord], *, history: bool = False
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Charge the complete Core projection, not only the memory bodies.
 
-        Like Core's skill renderer, charge one token per UTF-8 byte: an offline
-        upper bound for byte-pair tokenizers over raw UTF-8, not provider usage
-        or framing.
-        Keep evidence/metadata intact and preserve the ranked prefix.
+        One unit per UTF-8 byte is a conservative bound, not a provider bill.
+        Core uses default JSON separators; the SDK uses compact separators.
+        Reserve separate room in a C-01 frame for the surrounding envelope.
         """
-        limit = self.settings.recall_token_limit
-        items: list[dict[str, Any]] = []
+        limit = min(self.settings.recall_token_limit, MAX_RESULT_BYTES)
+        rows = {rec.id: rec for rec in records} if history else {}
 
-        def cost() -> int:
-            # Core serializes the inner result with default separators, not
-            # the SDK transport's compact JSON. Include count and all fields.
-            payload = json.dumps({"items": items, "count": len(items)}, ensure_ascii=False)
+        def cost(page: list[dict[str, Any]]) -> int:
+            payload = json.dumps({"items": page, "count": len(page)}, ensure_ascii=False)
             return len(payload.encode("utf-8"))
 
-        used = cost()
+        items: list[dict[str, Any]] = []
+        used = cost(items)
         for rec in records:
             item = {
                 "id": rec.id,
@@ -338,31 +340,44 @@ class MemoryTools:
                 "namespace": rec.namespace,
                 "confidence": round(float(rec.confidence), 3),
                 "score": round(float(rec.score), 3),
-                **({"kind": rec.kind, "evidence": rec.evidence, "verified_at": rec.verified_at}
-                   if rec.kind == "lesson" else {}),
             }
-            items.append(item)
-            candidate_cost = cost()
-            if candidate_cost <= limit:
-                used = candidate_cost
+            if rec.kind == "lesson":
+                item.update(kind=rec.kind, evidence=rec.evidence, verified_at=rec.verified_at)
+            page = [*items, item]
+            if history:
+                # Adding a neighbour may change the cost of *earlier* rows.
+                # Do not leak or charge links to a skipped candidate, and
+                # never modify the accepted page until the new one fits.
+                visible = {entry["id"] for entry in page}
+                page = [entry.copy() for entry in items] + [item]
+                for entry in page:
+                    source = rows[entry["id"]]
+                    entry["status"] = "superseded" if source.superseded_by else "active"
+                    entry["supersedes"] = [source.supersedes] if source.supersedes in visible else []
+                    if source.superseded_by in visible:
+                        entry["superseded_by"] = source.superseded_by
+
+            size = cost(page)
+            if size <= limit:
+                items, used = page, size
+                continue
+            if rec.kind == "lesson":
+                # Four sections + evidence are atomic. Try the next ranked row.
                 continue
 
-            item["text"] = "…"
-            if cost() > limit:
-                items.pop()  # Even metadata plus the marker will not fit.
-                break
-
-            # Find the longest fitting code-point prefix. Serializing each
-            # candidate also accounts for escaping and the ellipsis itself.
+            # Longest code-point prefix whose escaped form including the
+            # marker fits. A marker without content must never count as a hit.
             low, high = 0, len(rec.text) - 1
             while low < high:
                 mid = (low + high + 1) // 2
                 item["text"] = rec.text[:mid].rstrip() + "…"
-                if cost() <= limit:
+                if cost(page) <= limit:
                     low = mid
                 else:
                     high = mid - 1
-            item["text"] = rec.text[:low].rstrip() + "…"
-            used = cost()
-            break
+            prefix = rec.text[:low].rstrip()
+            if prefix:
+                item["text"] = prefix + "…"
+                items, used = page, cost(page)
+                break
         return items, used

@@ -180,6 +180,15 @@ class SkillBudget:
             session = min(session, policy.session_budget_skills)
         return self._daily < daily and self._sessions.get(session_id, 0) < session
 
+    def tighten(self, *, daily: int, session: int) -> bool:
+        """The same event-loop ledger retains all accepted proposals; zero blocks."""
+        if type(daily) is not int or type(session) is not int or not 0 <= daily <= 20 or not 0 <= session <= 3:
+            raise ValueError("invalid skill proposal limits")
+        before = (self.daily_limit, self.session_limit)
+        self.daily_limit = min(self.daily_limit, daily)
+        self.session_limit = min(self.session_limit, session)
+        return before != (self.daily_limit, self.session_limit)
+
     def spend(self, session_id: str) -> None:
         self._roll()
         self._daily += 1

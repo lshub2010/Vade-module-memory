@@ -444,6 +444,7 @@ def test_build_app_hands_the_real_client_to_the_service(tmp_path, monkeypatch, c
         captured["service"] = service
         return "app"
 
+    monkeypatch.setattr(server, "_supports_evolution", lambda: True)  # fake adapter, no SDK
     monkeypatch.setattr(server, "_build_module_app", fake_build_module_app)
 
     with Upstream((200, {"choices": [{"message": {"content": SUMMARY_OK}}]})) as upstream:
@@ -483,6 +484,7 @@ def test_build_app_without_a_base_url_keeps_llm_none(tmp_path, monkeypatch, capl
     from memory_module import server
 
     captured: dict = {}
+    monkeypatch.setattr(server, "_supports_evolution", lambda: True)  # fake adapter, no SDK
     monkeypatch.setattr(server, "_build_module_app", lambda service: captured.setdefault("service", service))
     monkeypatch.setattr(
         server.MemorySettings,

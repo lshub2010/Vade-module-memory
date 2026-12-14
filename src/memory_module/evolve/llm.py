@@ -97,6 +97,16 @@ class DailyBudget:
             self._roll()
             return None if self.unlimited else max(0, self.limit - self.spent)
 
+    def tighten(self, limit: int) -> bool:
+        """Restrict the live ledger. A remote zero (unlimited) never lifts a cap."""
+        if type(limit) is not int or not 0 <= limit <= 1_000_000:
+            raise ValueError("invalid daily token budget")
+        with self._lock:
+            if not limit or (not self.unlimited and limit >= self.limit):
+                return False
+            self.limit = limit
+            return True
+
     def _charge(self, tokens: int, *, incurred: bool) -> bool:
         # One synchronous critical section, never held across a model await.
         # Unlimited removes the gate, not accounting. Already-received output

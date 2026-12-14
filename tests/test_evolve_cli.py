@@ -16,8 +16,6 @@ from memory_module.evolve.config import EvolveSettings
 from memory_module.settings import MemorySettings
 from memory_module.store import new_ulid
 
-pytest.importorskip("vade_sdk")
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -54,7 +52,7 @@ def test_consolidate_cli_runs_and_reports_json(tmp_path):
     assert payload["run_id"] >= 1
 
 
-def test_build_app_routes_events_through_both_layers(tmp_path):
+def test_build_app_routes_events_through_both_layers(tmp_path, event_sdk):
     from memory_module.server import MemoryService, build_app
 
     service = MemoryService(
@@ -100,7 +98,7 @@ def test_build_app_routes_events_through_both_layers(tmp_path):
     service.close()
 
 
-def test_subscription_off_denied_or_granted_pending_only(tmp_path):
+def test_subscription_off_denied_or_granted_pending_only(tmp_path, event_sdk):
     from uuid import uuid4
     from memory_module.server import MemoryService, build_app
 
@@ -162,7 +160,7 @@ def test_subscription_off_denied_or_granted_pending_only(tmp_path):
         asyncio.run(scenario(enabled, allowed))
 
 
-def test_live_hot_controls_keep_local_opt_in_and_reauthorize(tmp_path):
+def test_live_hot_controls_keep_local_opt_in_and_reauthorize(tmp_path, event_sdk):
     from memory_module.server import MemoryService, build_app
 
     class Link:
@@ -227,3 +225,59 @@ def test_live_hot_controls_keep_local_opt_in_and_reauthorize(tmp_path):
 
     asyncio.run(scenario(False))
     asyncio.run(scenario(True))
+
+
+@pytest.mark.parametrize("missing", [
+    "on_event", "on_config", "subscribe_events", "set_event_delivery_enabled", "propose_skill",
+    "_start_event_delivery", "_stop_event_delivery",
+])
+async def test_legacy_event_sdk_keeps_memory_working_without_evolution(
+    tmp_path, monkeypatch, caplog, sdk, missing,
+):
+    """Exercise the actual 0.2.0+b01 fallback and incomplete SDK upgrades."""
+    from memory_module.evolve.revision_sync import KEY
+    from memory_module.evolve.session_policy import LIMITS
+    from memory_module.server import MemoryService, build_app
+
+    monkeypatch.delattr(sdk.ModuleApp, missing, raising=False)
+    monkeypatch.setenv("MEMORY_EVOLVE_ACTIVE_REVISIONS", "1")
+    monkeypatch.setenv("MEMORY_EVOLVE_SESSION_POLICY", "1")
+    service = MemoryService(
+        MemorySettings(data_dir=tmp_path, embedding_dim=8),
+        embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=True), llm=object(),
+    )
+    try:
+        app = build_app(service)
+        assert "SDK lacks authorized event delivery" in caplog.text
+        assert not app.check()
+        config = app.manifest()["capabilities"]["config"]["properties"]
+        assert not (config.keys() & (set(LIMITS) | {KEY}))
+        assert not (await app.dispatch_config(1, {"evolve_enabled": True}))["applied"]
+        await app.dispatch_event("session.closed", {"session_id": new_ulid(), "turns": []})
+        await app._stop_event_delivery()
+        assert service.worker is None and service.llm is None
+        assert not service.config_values
+        assert (await app.dispatch_rpc("memory/admin_stats", {}))["evolve"] is None
+        saved = await app.call_tool("remember", {"text": "兼容旧版 SDK"})
+        assert saved["ok"]
+        found = await app.call_tool("recall", {"query": "旧版"})
+        assert found["result"]["items"][0]["id"] == saved["result"]["id"]
+    finally:
+        service.close()
+
+
+def test_legacy_runtime_does_not_construct_worker_or_model(tmp_path, monkeypatch, sdk):
+    from memory_module import server
+
+    monkeypatch.delattr(sdk.ModuleApp, "subscribe_events", raising=False)
+    monkeypatch.setenv("MEMORY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MEMORY_EVOLVE_ENABLED", "1")
+    monkeypatch.setenv("MEMORY_EVOLVE_LLM_BASE_URL", "https://unused.invalid")
+    monkeypatch.setattr(server, "OpenAICompatLLM", lambda **kw: pytest.fail("model constructed"))
+    monkeypatch.setattr(server, "EvolveWorker", lambda *a, **kw: pytest.fail("worker constructed"))
+    service = server._runtime_service()
+    try:
+        assert not service.evolve.enabled
+        assert not server.build_app(service).check()
+    finally:
+        service.close()

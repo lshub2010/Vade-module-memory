@@ -23,7 +23,8 @@ from typing import Any, Mapping
 
 from .errors import MemoryFailure
 from .settings import MemorySettings
-from .store import MemoryBackend, MemoryRecord, StagingRecord, ULID_RE, wire_session_id
+from .wire import MAX_RESULT_BYTES, wire_bytes
+from .store import MemoryBackend, MemoryRecord, ULID_RE, wire_session_id
 
 __all__ = ["RpcDispatcher", "handle_event", "admin_item", "MEMORY_RPC_METHODS"]
 
@@ -82,7 +83,9 @@ def admin_item(rec: MemoryRecord) -> dict[str, Any]:
     """The one admin item shape. Deliberately has no transcript fields."""
     return {
         "id": rec.id,
-        "layer": rec.layer,
+        # Staging is a status, not a third C-16 memory layer. These
+        # candidates target global storage but are not visible to recall.
+        "layer": "global" if rec.layer == "staging" else rec.layer,
         "namespace": rec.namespace,
         "status": rec.status or _derive(rec),
         "text": rec.text,
@@ -94,7 +97,7 @@ def admin_item(rec: MemoryRecord) -> dict[str, Any]:
         "created_at": int(rec.created_at),
         "expires_at": rec.expires_at,
         "hit_count": int(rec.hit_count),
-        "supersedes": rec.supersedes,
+        "supersedes": [rec.supersedes] if rec.supersedes else [],
         "superseded_by": rec.superseded_by,
         "evidence": rec.evidence,
         "verified_at": rec.verified_at,
@@ -108,29 +111,6 @@ def _derive(rec: MemoryRecord) -> str:
     if rec.deleted_at is not None:
         return "archived"
     return "active"
-
-
-def _staging_item(staging: StagingRecord) -> dict[str, Any]:
-    return {
-        "id": staging.id,
-        "layer": "staging",
-        "namespace": staging.namespace,
-        "status": "staging",
-        "text": staging.text,
-        "tags": [],
-        "kind": staging.kind,
-        "confidence": round(float(staging.confidence), 3),
-        "source": "evolve",
-        "session_id": "",
-        "created_at": int(staging.created_at),
-        "expires_at": None,
-        "hit_count": 0,
-        "supersedes": None,
-        "superseded_by": None,
-        "evidence": staging.evidence,
-        "verified_at": None,
-        "promoted_by": None,
-    }
 
 
 class RpcDispatcher:
@@ -167,17 +147,19 @@ class RpcDispatcher:
         if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
             raise MemoryFailure("INVALID_ARGUMENT", "limit must be an integer within [1, 500]")
         records = self.backend.read_session(session_id, limit)
-        return {
-            "items": [
-                {
-                    "id": rec.id,
-                    "text": rec.text,
-                    "tags": list(rec.tags),
-                    "created_at": int(rec.created_at),
-                }
-                for rec in records
-            ]
-        }
+        # C-12's character budget is applied by storage; many tags can still
+        # push this private RPC over C-01. Return a prefix of complete rows.
+        items = []
+        used = wire_bytes({"items": []})
+        for rec in records:
+            item = {"id": rec.id, "text": rec.text, "tags": list(rec.tags), "created_at": int(rec.created_at)}
+            used += wire_bytes(item) + int(bool(items))
+            if used > MAX_RESULT_BYTES:
+                if not items:
+                    raise MemoryFailure("PAYLOAD_TOO_LARGE", "session item exceeds a single reply frame")
+                break
+            items.append(item)
+        return {"items": items}
 
     # --------------------------------------------------------------- admin
     def _memory_admin_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -199,23 +181,32 @@ class RpcDispatcher:
         cursor = params.get("cursor")
         if cursor is not None and not isinstance(cursor, str):
             raise MemoryFailure("INVALID_ARGUMENT", "cursor must be a string")
-        items, next_cursor = self.backend.admin_list(
+        filters = dict(
             layer=layer or None,
             namespace=namespace or None,
             status=status or None,
             t_from=_optional_int(params.get("from"), "from"),
             t_to=_optional_int(params.get("to"), "to"),
             q=q or None,
-            limit=limit,
             cursor=cursor or None,
         )
-        return {"items": [admin_item(item) for item in items], "next_cursor": next_cursor}
+        # Cursors belong to the backend. Request a smaller page rather than
+        # slicing a large answer and losing every row before its old cursor.
+        while True:
+            rows, next_cursor = self.backend.admin_list(limit=limit, **filters)
+            page = {"items": [admin_item(row) for row in rows], "next_cursor": next_cursor}
+            if wire_bytes(page) <= MAX_RESULT_BYTES:
+                return page
+            if len(rows) <= 1:
+                raise MemoryFailure("PAYLOAD_TOO_LARGE", "admin item exceeds a single reply frame")
+            limit = len(rows) // 2
 
     def _memory_admin_get(self, params: dict[str, Any]) -> dict[str, Any]:
         mem_id = _require_id(params.get("id"))
         record, chain = self.backend.admin_get(mem_id)
-        return {
-            "item": admin_item(record),
+        item = admin_item(record)
+        detail = {
+            **item,
             "chain": [
                 {
                     "id": item.id,
@@ -225,6 +216,13 @@ class RpcDispatcher:
                 for item in chain
             ],
         }
+        if wire_bytes(detail) > MAX_RESULT_BYTES:
+            raise MemoryFailure("PAYLOAD_TOO_LARGE", "admin detail exceeds a single reply frame")
+        # C-16 requires the MemoryItem at the top level. Keep the historical
+        # nested alias only if the complete reply still fits a single frame.
+        if wire_bytes({**detail, "item": item}) <= MAX_RESULT_BYTES:
+            detail["item"] = dict(item)
+        return detail
 
     def _memory_admin_promote(self, params: dict[str, Any]) -> dict[str, Any]:
         staging_id = _require_id(params.get("id"))

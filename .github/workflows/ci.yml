@@ -6,11 +6,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -22,6 +27,72 @@ jobs:
         # C-12, and a skipped contract test would be a fake green.
         run: python -m pip install -U pip pytest pytest-asyncio jsonschema
       - name: Unit tests (no SDK needed)
-        run: python -m pytest tests -q
+        run: |
+          python -c "import importlib.util; assert importlib.util.find_spec('vade_sdk') is None"
+          python -m pytest tests -q -rs
       - name: Standalone self-test (no core, no network, no key)
         run: PYTHONPATH=src python -m memory_module --self-test
+
+  sdk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: legacy
+            core_ref: e43c2330ef647afc92899df5be5b386a9721261e  # v0.2.0-beta.1
+          - lane: paired
+            core_ref: 88b1812ae8f8ecdc4a70e1a65b413f0fc67bbf4d  # Core #46; not a release tag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: lshub2010/Vade
+          ref: ${{ matrix.core_ref }}
+          path: companion
+          persist-credentials: false
+          # Core loads schema/errors.json on import. Cone mode includes the
+          # top-level requirements files alongside these directories.
+          sparse-checkout: |
+            sdk/python
+            core/vade
+            schema
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check SDK source and run compatibility tests
+        env:
+          LANE: ${{ matrix.lane }}
+          CORE_REF: ${{ matrix.core_ref }}
+        run: |
+          set -eu
+          test "$(git -C companion rev-parse HEAD)" = "$CORE_REF"
+          export PYTHONPATH="$PWD/companion/sdk/python"
+          if [ "$LANE" = paired ]; then
+            python -m pip install -r companion/requirements-dev.txt
+            export PYTHONPATH="$PYTHONPATH:$PWD/companion/core"
+            python -c "import vade.events.transcript, vade.loop.engine"
+          else
+            python -m pip install pytest pytest-asyncio jsonschema
+          fi
+          python - <<'PY'
+          from pathlib import Path
+          import vade_sdk.transport
+          assert Path(vade_sdk.__file__).resolve().is_relative_to(Path("companion/sdk/python").resolve())
+          PY
+          python -m pytest tests -q -rs --junitxml=sdk-results.xml
+          python - <<'PY'
+          import os
+          from xml.etree import ElementTree as ET
+          results = ET.parse("sdk-results.xml")
+          cases = results.findall(".//testcase")
+          passed = {c.get("name") for c in cases if c.find("skipped") is None}
+          assert "test_real_sdk_envelope_preserves_the_budgeted_result" in passed
+          assert "test_legacy_runtime_does_not_construct_worker_or_model" in passed
+          if os.environ["LANE"] == "paired":
+              assert not results.findall(".//skipped"), "unexpected skip on paired Core/SDK"
+              assert "test_ac62_core_injection_and_rolling_close_for_100_turns" in passed
+              assert "test_grant_replay_revocation_reconnect_never_relax_or_reset" in passed
+          PY
