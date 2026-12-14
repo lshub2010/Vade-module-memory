@@ -29,6 +29,13 @@ Vade 的**过程记忆**：存得住（两层、去重、冲突不覆盖、超�
 - **工具参数里没有 `session_id`**。`scope="session"` 时由 core 通过 `ctx.session_id`
   注入；模型直接传 `session_id` 会被 manifest 的 `additionalProperties:false` 拒绝。
 
+召回按 Core 实际使用的完整 `{items, count}` JSON（含默认分隔空格、转义、tags 和
+lesson evidence）计费。沿用 Core 技能渲染器的保守规则，每个 UTF-8 字节计 1 个预算
+单位；这不是供应商实际 token 数，也不含消息框架开销。预算不足时只裁返回副本的
+`text`，省略号也计费；evidence 和其他元数据保持完整，连元数据和省略号都放不下
+时停止返回后续条目，保留排序前缀。数据库正文不变，`count` 是实际返回条数，
+小预算可以返回空列表。该规则不改变会话注入的字符预算或 evolver 的既有记账。
+
 ## 两层记忆（D40）
 
 | | `session` | `global` |

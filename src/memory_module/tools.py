@@ -13,6 +13,7 @@ field, never the memory body.
 
 from __future__ import annotations
 
+import json
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -132,11 +133,10 @@ def _require_int(value: Any, field: str, minimum: int, maximum: int) -> int:
 
 
 def estimate_tokens(text: str) -> int:
-    """Cheap provider-independent estimate: ~4 characters per token.
+    """Legacy evolver accounting estimate: ~4 characters per token.
 
-    `recall` budgets in tokens (C-18 `memory.recall_token_limit`, default 800);
-    this is the project accounting heuristic, not a provider tokenizer. Actual
-    usage can be higher, particularly for CJK text.
+    This is not a provider tokenizer and can underestimate CJK text. Recall
+    uses a separate conservative bound over the complete result JSON.
     """
     return max(1, math.ceil(len(text) / 4))
 
@@ -312,33 +312,57 @@ class MemoryTools:
         return [float(value) for value in vec]
 
     def _budget(self, records: Sequence[MemoryRecord]) -> tuple[list[dict[str, Any]], int]:
-        """Apply `recall_token_limit`; clip only the returned copy, never the row."""
-        budget_chars = max(1, int(self.settings.recall_token_limit) * 4)
-        used = 0
+        """Budget Core's complete result JSON; clip only returned text copies.
+
+        Like Core's skill renderer, charge one token per UTF-8 byte: an offline
+        upper bound for byte-pair tokenizers over raw UTF-8, not provider usage
+        or framing.
+        Keep evidence/metadata intact and preserve the ranked prefix.
+        """
+        limit = self.settings.recall_token_limit
         items: list[dict[str, Any]] = []
+
+        def cost() -> int:
+            # Core serializes the inner result with default separators, not
+            # the SDK transport's compact JSON. Include count and all fields.
+            payload = json.dumps({"items": items, "count": len(items)}, ensure_ascii=False)
+            return len(payload.encode("utf-8"))
+
+        used = cost()
         for rec in records:
-            text = rec.text
-            remaining = budget_chars - used
-            if remaining <= 0:
+            item = {
+                "id": rec.id,
+                "text": rec.text,
+                "tags": list(rec.tags),
+                "layer": rec.layer,
+                "namespace": rec.namespace,
+                "confidence": round(float(rec.confidence), 3),
+                "score": round(float(rec.score), 3),
+                **({"kind": rec.kind, "evidence": rec.evidence, "verified_at": rec.verified_at}
+                   if rec.kind == "lesson" else {}),
+            }
+            items.append(item)
+            candidate_cost = cost()
+            if candidate_cost <= limit:
+                used = candidate_cost
+                continue
+
+            item["text"] = "…"
+            if cost() > limit:
+                items.pop()  # Even metadata plus the marker will not fit.
                 break
-            clipped = False
-            if len(text) > remaining:
-                text = text[: max(0, remaining - 1)].rstrip() + "…"
-                clipped = True
-            items.append(
-                {
-                    "id": rec.id,
-                    "text": text,
-                    "tags": list(rec.tags),
-                    "layer": rec.layer,
-                    "namespace": rec.namespace,
-                    "confidence": round(float(rec.confidence), 3),
-                    "score": round(float(rec.score), 3),
-                    **({"kind": rec.kind, "evidence": rec.evidence, "verified_at": rec.verified_at}
-                       if rec.kind == "lesson" else {}),
-                }
-            )
-            used += len(text)
-            if clipped:
-                break
+
+            # Find the longest fitting code-point prefix. Serializing each
+            # candidate also accounts for escaping and the ellipsis itself.
+            low, high = 0, len(rec.text) - 1
+            while low < high:
+                mid = (low + high + 1) // 2
+                item["text"] = rec.text[:mid].rstrip() + "…"
+                if cost() <= limit:
+                    low = mid
+                else:
+                    high = mid - 1
+            item["text"] = rec.text[:low].rstrip() + "…"
+            used = cost()
+            break
         return items, used
