@@ -1,8 +1,8 @@
 """Synthetic RFC-0018 notifications and the actual summary and SQLite gates."""
 import asyncio
+from importlib.util import find_spec
 
 import pytest
-from vade_sdk import transport
 
 from memory_module.embed import FakeEmbedding
 from memory_module.errors import MemoryFailure
@@ -11,6 +11,11 @@ from memory_module.evolve.session_policy import LIMITS
 from memory_module.server import MemoryService, SUBSCRIPTIONS, build_app
 from memory_module.settings import MemorySettings
 from memory_module.store import MemoryRecord, new_ulid
+
+if find_spec("vade_sdk") is None:
+    pytest.skip("requires the optional Vade SDK", allow_module_level=True)
+
+from vade_sdk import transport
 
 
 @pytest.fixture

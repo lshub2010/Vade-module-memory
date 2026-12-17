@@ -1,5 +1,6 @@
 """AC-25 metadata is opt-in, transient, non-enumerable and never model input."""
 import asyncio
+from importlib.util import find_spec
 import json
 
 import pytest
@@ -57,6 +58,9 @@ def test_one_use_expiry_revocation_and_fresh_link():
 
 
 def test_memory_requires_both_opt_ins_and_existing_authorization(tmp_path, monkeypatch):
+    if find_spec("vade_sdk") is None:
+        pytest.skip("requires the optional Vade SDK")
+
     async def scenario(local, revisions, granted):
         if revisions:
             monkeypatch.setenv("MEMORY_EVOLVE_ACTIVE_REVISIONS", "1")
