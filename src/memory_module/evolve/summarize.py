@@ -18,7 +18,6 @@ Output rules:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
@@ -28,7 +27,8 @@ from typing import Any, Mapping, Sequence
 from ..errors import MemoryFailure
 from ..store import NAMESPACE_RE, ULID_RE, MemoryBackend, MemoryRecord, content_hash
 from .config import DEFAULT_NAMESPACE, LESSON_NAMESPACE, EvolveSettings
-from .llm import EvolveLLM, LlmCallable, parse_strict_json
+from .lessons import Observation, corrected, failed, lesson_row, observations
+from .llm import DailyBudget, EvolveLLM, LlmCallable, parse_strict_json
 from .review import TurnReviewer
 
 __all__ = [
@@ -56,7 +56,7 @@ _SUMMARY_PROMPT = """你是记忆系统的会话总结器。根据 rolling summa
 - 只输出一个 JSON 对象，不要 markdown 代码块，不要解释。
 - summary ≤ 300 字：这个会话解决了什么、结论是什么；不写过程流水账。
 - facts 最多 10 条，只写会话中确认的事实或偏好；没有就空数组。
-- lessons 最多 1 条，evidence 必须含 turn_id、tool、result_digest、claim 四键（C-12）；缺任一项就空数组。
+- lessons 最多 1 条，evidence 只写输入中的 turn_id、tool 及可核验的 claim；缺任一项就空数组。
 - negative_feedback 判的是「用户有没有否定」，不是任务顺不顺；模型自我纠错不算。
 - skill_candidate 只是「值得考虑」，最终仍由四条硬条件裁决。
 
@@ -64,7 +64,7 @@ JSON 形状：
 {"summary":"...",
  "facts":[{"text":"...","namespace":"user:default","importance":4,"confidence":0.8}],
  "lessons":[{"when":"...","do":"...","pitfall":"...","verify":"...",
-             "evidence":{"turn_id":"...","tool":"...","result_digest":"sha256:...","claim":"..."}}],
+             "evidence":{"turn_id":"...","tool":"...","claim":"..."}}],
  "negative_feedback":false,
  "skill_candidate":false}
 
@@ -116,19 +116,19 @@ def sanitize_turn(turn: Mapping[str, Any], redact: Sequence[str]) -> dict[str, A
     out: dict[str, Any] = {}
     for key in ("turn_id", "state"):
         value = turn.get(key)
-        if isinstance(value, str):
+        if isinstance(value, str) and len(value) <= 128:
             out[key] = value
     for key in ("negative", "self_corrected"):
         value = turn.get(key)
         if isinstance(value, bool):
             out[key] = value
     calls = turn.get("tool_calls")
-    if isinstance(calls, list):
+    if isinstance(calls, list) and "tool_calls" not in redact and "tool" not in redact:
         names: list[str] = []
         for call in calls[:16]:
             if isinstance(call, Mapping):
                 name = call.get("tool") or call.get("name")
-                if isinstance(name, str) and name and name not in names:
+                if isinstance(name, str) and 0 < len(name) <= 128 and name not in names:
                     names.append(name)
         out["tool_names"] = names[:8]
     text = turn.get("user_text")
@@ -181,51 +181,27 @@ def _validate_summary(payload: Mapping[str, Any]) -> None:
             raise ValueError(f"{key} must be a boolean")
 
 
-def _lesson_row(item: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    when = str(item.get("when") or "").strip()
-    do = str(item.get("do") or "").strip()
-    pitfall = str(item.get("pitfall") or "").strip()
-    verify = str(item.get("verify") or "").strip()
-    if not (do or pitfall or verify):
-        return None
-
-    raw = item.get("evidence")
-    locator = (
-        {str(key): value for key, value in raw.items() if value not in (None, "", [], {})}
-        if isinstance(raw, Mapping)
-        else {}
-    )
-    if not locator:
-        # A lesson must be auditable; without a turn/tool/claim there is
-        # nothing to verify later (M4b §八).
-        return None
-
-    head = f"当{when}时" if when and not when.endswith("时") else when
-    text = "，".join(part for part in (head, do) if part)
-    if pitfall:
-        text = f"{text}；注意：{pitfall}" if text else f"注意：{pitfall}"
-    if verify:
-        text = f"{text}；验证：{verify}" if text else f"验证：{verify}"
-
-    evidence = dict(locator)
-    for key, value in (("when", when), ("do", do), ("pitfall", pitfall), ("verify", verify)):
-        if value:
-            evidence.setdefault(key, value)
-    # C-12 requires all four locator keys. The evolver never sees the raw tool
-    # result, so when the model omits `result_digest` we digest the claim it
-    # did give: deterministic, content-addressed, and never a fabricated tool
-    # output. `turn_id`/`tool`/`claim` stay mandatory — without them there is
-    # nothing to look up.
-    if not str(evidence.get("turn_id") or "").strip():
-        return None
-    if not str(evidence.get("tool") or "").strip():
-        return None
-    if not str(evidence.get("claim") or "").strip():
-        return None
-    if not str(evidence.get("result_digest") or "").strip():
-        digest = hashlib.sha256(str(evidence["claim"]).encode("utf-8")).hexdigest()
-        evidence["result_digest"] = f"sha256:{digest[:32]}"
-    return _clip(text, MAX_FACT_CHARS), evidence
+def _recent(
+    turns: Sequence[Mapping[str, Any]], tail: Any, redact: Sequence[str]
+) -> list[dict[str, Any]]:
+    # C-06 stores text separately. Join by an exact, unique turn_id in this
+    # close event only. Never zip by position or carry assistant prose.
+    texts: dict[str, str | None] = {}
+    if isinstance(tail, list) and "tail" not in redact:
+        for item in tail[-MAX_TAIL_TURNS:]:
+            if not isinstance(item, Mapping):
+                continue
+            key, text = item.get("turn_id"), item.get("user_text")
+            if isinstance(key, str) and key:
+                texts[key] = text if key not in texts and isinstance(text, str) else None
+    result = []
+    for turn in turns:
+        key = turn.get("turn_id")
+        value = texts.get(key) if isinstance(key, str) else None
+        if value is not None:
+            turn = {**turn, "user_text": value}
+        result.append(sanitize_turn(turn, redact))
+    return result
 
 
 class SessionSummarizer:
@@ -243,6 +219,7 @@ class SessionSummarizer:
         namespace: str = DEFAULT_NAMESPACE,
         logger: logging.Logger | None = None,
         timeout_s: float = 30.0,
+        token_budget: DailyBudget | None = None,
         memory_write_limit: int | None = None,
     ) -> None:
         self.backend = backend
@@ -251,7 +228,9 @@ class SessionSummarizer:
         self.reviewer = reviewer
         self.namespace = namespace
         self._log = logger or _log
-        self._llm = EvolveLLM(llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log)
+        self._llm = EvolveLLM(
+            llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log, budget=token_budget
+        )
         self._clock = clock or (lambda: int(time.time()))
         self._write_limit = min(
             settings.session_char_limit,
@@ -290,7 +269,12 @@ class SessionSummarizer:
             )
             return SummaryOutcome(status="skipped", turns=len(turns))
 
-        tail = [sanitize_turn(turn, self.settings.redact) for turn in turns[-MAX_TAIL_TURNS:]]
+        impaired = any(failed(turn) or corrected(turn) for turn in turns)
+        recent = turns[-MAX_TAIL_TURNS:]
+        tail = _recent(recent, data.get("tail"), self.settings.redact)
+        self._log.info(
+            "evolve_session_close input_kind=rolling turns=%d tail=%d", len(turns), len(tail)
+        )
         rolling = self.reviewer.rolling_summary(session_id) if self.reviewer else ""
         if len(rolling) > self.settings.summary_char_budget():
             rolling = rolling[-self.settings.summary_char_budget() :]
@@ -304,7 +288,7 @@ class SessionSummarizer:
         if not result.ok:
             stored = 0
             fallback_text = self._fallback_summary(result.raw)
-            if fallback_text:
+            if fallback_text and not impaired:
                 stored = self._store_summary(session_id, fallback_text, fallback=True)
             return SummaryOutcome(
                 status="degraded",
@@ -315,10 +299,24 @@ class SessionSummarizer:
             )
 
         payload_json = result.payload or {}
-        facts, facts_dropped = self._write_facts(payload_json.get("facts"), session_id)
-        lessons, lesson_dropped = self._write_lessons(payload_json.get("lessons"), session_id)
+        negative = bool(payload_json.get("negative_feedback"))
+        only_lessons = impaired or negative
+        observed = [
+            obs for turn, visible in zip(recent, tail)
+            if not impaired or failed(turn) or corrected(turn)
+            for obs in observations(turn, visible)
+            if "result_digest" not in self.settings.redact
+        ]
+        facts, facts_dropped = self._write_facts(
+            None if only_lessons else payload_json.get("facts"), session_id
+        )
+        lessons, lesson_dropped = self._write_lessons(
+            payload_json.get("lessons") if not only_lessons or self.settings.failure_learning else None,
+            session_id,
+            observed,
+        )
         summary = payload_json.get("summary")
-        stored = self._store_summary(session_id, summary if isinstance(summary, str) else "")
+        stored = 0 if only_lessons else self._store_summary(session_id, summary)
         return SummaryOutcome(
             status="ok",
             turns=len(turns),
@@ -327,8 +325,8 @@ class SessionSummarizer:
             lessons=lessons,
             dropped=facts_dropped + lesson_dropped,
             retried=result.retried,
-            negative_feedback=bool(payload_json.get("negative_feedback")),
-            skill_candidate=bool(payload_json.get("skill_candidate")),
+            negative_feedback=negative,
+            skill_candidate=not only_lessons and bool(payload_json.get("skill_candidate")),
         )
 
     # --------------------------------------------------------------- writers
@@ -376,7 +374,9 @@ class SessionSummarizer:
             written += 1
         return written, dropped
 
-    def _write_lessons(self, value: Any, session_id: str) -> tuple[int, int]:
+    def _write_lessons(
+        self, value: Any, session_id: str, observed: Sequence[Observation]
+    ) -> tuple[int, int]:
         if not isinstance(value, list):
             return 0, 0
         written = 0
@@ -387,29 +387,29 @@ class SessionSummarizer:
             if not isinstance(item, Mapping):
                 dropped += 1
                 continue
-            row = _lesson_row(item)
+            row = lesson_row(item, observed)
             if row is None:
                 dropped += 1
                 continue
             text, evidence = row
             confidence = min(
+                0.6,
                 _as_unit_float(item.get("confidence"), self.settings.lesson_confidence_floor),
                 self.settings.lesson_confidence_floor,
             )
             try:
-                self.backend.staging_put(
+                staged = self.backend.stage_lesson_once(
                     text,
                     LESSON_NAMESPACE,
                     session_id,
                     self._embed(text),
                     confidence,
-                    kind="lesson",
                     evidence=evidence,
                 )
             except MemoryFailure:
                 dropped += 1
                 continue
-            written += 1
+            written += int(staged)
             break
         return written, dropped
 
@@ -444,7 +444,7 @@ class SessionSummarizer:
             embedding=vector,
         )
         try:
-            self.backend.put(rec)
+            self.backend.put_evolved(rec)
         except MemoryFailure as exc:
             self._log.warning(
                 "evolve_degraded trigger=session_close reason=%s", exc.code

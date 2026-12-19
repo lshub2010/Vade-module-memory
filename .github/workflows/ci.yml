@@ -6,11 +6,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -22,6 +27,46 @@ jobs:
         # C-12, and a skipped contract test would be a fake green.
         run: python -m pip install -U pip pytest pytest-asyncio jsonschema
       - name: Unit tests (no SDK needed)
-        run: python -m pytest tests -q
+        run: |
+          python -c "import importlib.util; assert importlib.util.find_spec('vade_sdk') is None"
+          python -m pytest tests -q -rs
       - name: Standalone self-test (no core, no network, no key)
         run: PYTHONPATH=src python -m memory_module --self-test
+
+  paired-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: lshub2010/Vade
+          ref: 88b1812ae8f8ecdc4a70e1a65b413f0fc67bbf4d  # matching Core #46
+          path: companion
+          persist-credentials: false
+          sparse-checkout: |
+            sdk/python
+            core/vade
+            schema
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Exercise real paired SDK, Core, and recall envelope
+        run: |
+          python -m pip install -r companion/requirements-dev.txt
+          export PYTHONPATH="$PWD/companion/sdk/python:$PWD/companion/core"
+          python -c "from vade_sdk.transport import in_live_config_grant; import vade.loop.engine"
+          python -m pytest tests -q -rs --junitxml=paired-results.xml
+          python - <<'PYTEST'
+          from xml.etree import ElementTree as ET
+          cases = ET.parse("paired-results.xml").findall(".//testcase")
+          assert cases and not any(c.find("skipped") is not None for c in cases), "unexpected skip"
+          required = {
+              "test_real_sdk_envelope_preserves_the_budgeted_result",
+              "test_memory_requires_both_opt_ins_and_existing_authorization",
+              "test_grant_replay_revocation_reconnect_never_relax_or_reset",
+          }
+          missing = required - {c.get("name") for c in cases}
+          assert not missing, missing
+          PYTEST

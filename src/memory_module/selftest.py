@@ -35,7 +35,7 @@ def run_self_test() -> int:
             global_capacity=10,
             session_capacity=10,
             session_inject_char_limit=400,
-            recall_token_limit=200,
+            recall_token_limit=800,
             embedding_dim=32,
         )
         service = MemoryService(settings, embedder=LocalHashEmbedding(dim=32))
