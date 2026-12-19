@@ -1,0 +1,126 @@
+name: Promote reviewed module beta.1
+
+on:
+  workflow_dispatch:
+    inputs:
+      checksums_sha256:
+        type: string
+        required: true
+        description: "Independently reviewed SHA-256 of the Core SHA256SUMS file"
+      publish:
+        type: boolean
+        default: false
+        required: true
+        description: "Publish this verified module (defaults to verify only)"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-v0.8.0-beta.1
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - name: Check repository, tag and approval
+        env:
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REF" = refs/tags/v0.8.0-beta.1
+          test "${{ github.workflow_sha }}" = "$GITHUB_SHA"
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          case "$GITHUB_REPOSITORY" in
+            lshub2010/vade-module-echo|lshub2010/vade-module-fs|lshub2010/vade-module-shell|\
+            lshub2010/vade-module-model|lshub2010/vade-module-web|lshub2010/Vade-module-memory|\
+            lshub2010/Vade-module-mcp-bridge) ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.8.0-beta.1
+          persist-credentials: false
+      - name: Reuse only the installed and verified assets from Core
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          module="${GITHUB_REPOSITORY#*-module-}"
+          stem="${module//-/_}_module-1.0.0+sdk080b01"
+          wheel="$stem-py3-none-any.whl"
+          sdist="$stem.tar.gz"
+          manifest="$module-manifest.json"
+          gh release view v0.8.0-beta.1 -R lshub2010/Vade \
+            --json tagName,isDraft,isPrerelease | jq -e \
+            '.tagName == "v0.8.0-beta.1" and .isPrerelease == true and .isDraft == false'
+          mkdir upstream approved
+          gh release download v0.8.0-beta.1 -R lshub2010/Vade -D upstream \
+            -p SHA256SUMS -p release-sources.json -p "$wheel" -p "$sdist" -p "$manifest"
+          (
+            cd upstream
+            echo "$EXPECTED  SHA256SUMS" | sha256sum -c --strict -
+            for item in release-sources.json "$wheel" "$sdist" "$manifest"; do
+              test -s "$item"
+              test "$(grep -Fxc "$(sha256sum "$item")" SHA256SUMS)" -eq 1
+            done
+            jq -e --arg name "$module" '.tag == "v0.8.0-beta.1" and .modules[$name] == env.GITHUB_SHA' release-sources.json
+            cmp "$manifest" ../manifest.json
+            cp "$wheel" "$sdist" ../approved/
+            cp "$manifest" ../approved/manifest.json
+          )
+          cd approved
+          sha256sum manifest.json "$wheel" "$sdist" > SHA256SUMS
+          echo "digest=$(sha256sum SHA256SUMS | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approved-module
+          path: approved/*
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish && github.ref == 'refs/tags/v0.8.0-beta.1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.8.0-beta.1
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: approved-module
+          path: approved
+      - name: Verify the transferred set and publish once without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cd approved
+          # The promoted asset names come only from this allowlisted repository and the
+          # exact coordinated SDK version. Reject extras, symlinks and unexpected checksum entries.
+          module="${GITHUB_REPOSITORY#*-module-}"
+          stem="${module//-/_}_module-1.0.0+sdk080b01"
+          test "$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)" = \
+            "$(printf '%s\n' SHA256SUMS manifest.json "$stem-py3-none-any.whl" "$stem.tar.gz" | LC_ALL=C sort)"
+          for f in SHA256SUMS manifest.json "$stem-py3-none-any.whl" "$stem.tar.gz"; do
+            test -f "$f" && test ! -L "$f" && test -s "$f" || exit 1
+          done
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  SHA256SUMS" | sha256sum -c --strict -
+          sha256sum manifest.json "$stem-py3-none-any.whl" "$stem.tar.gz" | cmp - SHA256SUMS
+          gh release create v0.8.0-beta.1 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "$module v0.8.0-beta.1" --notes "Paired with Vade SDK 0.8.0+b01. See the matching Core release." \
+            manifest.json SHA256SUMS "$stem-py3-none-any.whl" "$stem.tar.gz"
