@@ -33,9 +33,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
-from ..store import ULID_RE
+from ..store import wire_session_id
 from .config import EvolveSettings
-from .llm import EvolveLLM, LlmCallable
+from .lessons import corrected
+from .llm import DailyBudget, EvolveLLM, LlmCallable
 
 __all__ = [
     "SkillDraft",
@@ -137,7 +138,7 @@ class Trajectory:
             return "too_few_distinct_tools"
         if any(bool(turn.get("negative")) for turn in self.turns):
             return "negative_feedback"
-        if any(bool(turn.get("self_corrected")) for turn in self.turns):
+        if any(corrected(turn) for turn in self.turns):
             return "self_corrected"
         return None
 
@@ -170,13 +171,14 @@ class SkillBudget:
             self._day = today
             self._daily = 0
 
-    def allow(self, session_id: str) -> bool:
+    def allow(self, session_id: str, *, policy: EvolveSettings | None = None) -> bool:
+        """Zero means no proposals. A stale or shared ledger must never lift a cap."""
         self._roll()
-        if self.daily_limit > 0 and self._daily >= self.daily_limit:
-            return False
-        if self.session_limit > 0 and self._sessions.get(session_id, 0) >= self.session_limit:
-            return False
-        return True
+        daily, session = self.daily_limit, self.session_limit
+        if policy is not None:
+            daily = min(daily, policy.daily_budget_skills)
+            session = min(session, policy.session_budget_skills)
+        return self._daily < daily and self._sessions.get(session_id, 0) < session
 
     def spend(self, session_id: str) -> None:
         self._roll()
@@ -285,7 +287,7 @@ def leaks(draft: SkillDraft) -> list[str]:
     found: list[str] = []
     if _ABSOLUTE_PATH.search(body):
         found.append("absolute_path")
-    if ULID_RE.search(body):
+    if re.search(r"(?<![A-Za-z0-9])(?:[0-9A-HJKMNP-TV-Z]{26}|[a-f0-9]{32})(?![A-Za-z0-9])", body):
         found.append("ulid")
     if _EMAIL.search(body):
         found.append("email")
@@ -304,21 +306,43 @@ class SkillGenerator:
         clock: Any = None,
         logger: logging.Logger | None = None,
         timeout_s: float = 30.0,
+        token_budget: DailyBudget | None = None,
         budget: SkillBudget | None = None,
         model: str = "",
     ) -> None:
         self.settings = settings
         self._log = logger or _log
-        self._llm = EvolveLLM(llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log)
+        self._llm = EvolveLLM(
+            llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log, budget=token_budget
+        )
         self._clock = clock or (lambda: int(time.time()))
+        self._token_budget_bound = token_budget is not None
         self.budget = budget or SkillBudget(
             settings.session_budget_skills, settings.daily_budget_skills, clock=clock
         )
         self.model = model
 
+    def bind_token_budget(self, budget: DailyBudget) -> None:
+        """Also support workers composed by hand, without discarding prior spend."""
+        previous = self._llm.budget
+        if previous is budget:
+            return
+        if self._token_budget_bound or previous.spent or previous.limit != budget.limit:
+            raise ValueError("attach a fresh generator with the same daily token policy")
+        self._llm.budget = budget
+        self._token_budget_bound = True
+
     def set_llm(self, llm: LlmCallable | None) -> None:
         """Rebind the model callable after a hot config change (RFC-0018)."""
         self._llm.set_call(llm)
+
+    def _within_budget(self, session_id: str) -> bool:
+        if not self.settings.enabled:
+            return False
+        if not self.budget.allow(session_id, policy=self.settings):
+            self._log.warning("evolve_budget_exceeded trigger=skill_evolve")
+            return False
+        return True
 
     async def maybe_propose(
         self,
@@ -339,8 +363,7 @@ class SkillGenerator:
         if failure is not None:
             self._log.info("evolve_skill_skipped reason=%s", failure)
             return None
-        if not self.budget.allow(session_id):
-            self._log.warning("evolve_budget_exceeded trigger=skill_evolve session=%s", session_id)
+        if not self._within_budget(session_id):
             return None
 
         prompt = _SKILL_PROMPT + json.dumps(
@@ -365,7 +388,9 @@ class SkillGenerator:
                 prompt + "\n\n[纠正] 上一版缺少必需段落、名字不合法或含具体路径/ID/邮箱，修正后重写。"
             )
             result = await self._llm.json_call(prompt_now, label="skill_evolve")
-            if not result.ok:
+            # An overlapping proposal can spend the last slot during the await.
+            # Recheck before a rewrite or delivery. No yield before spend().
+            if not result.ok or not self._within_budget(session_id):
                 return None
             try:
                 draft = _validate(result.payload or {})
@@ -398,7 +423,7 @@ class SkillGenerator:
             "action": action,
             "content": draft.render(),
             "derived_from": {
-                "session_id": session_id,
+                "session_id": wire_session_id(session_id),
                 "turn_ids": trajectory.turn_ids()[:64],
             },
         }

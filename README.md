@@ -29,6 +29,13 @@ Vade 的**过程记忆**：存得住（两层、去重、冲突不覆盖、超�
 - **工具参数里没有 `session_id`**。`scope="session"` 时由 core 通过 `ctx.session_id`
   注入；模型直接传 `session_id` 会被 manifest 的 `additionalProperties:false` 拒绝。
 
+召回按 Core 实际使用的完整 `{items, count}` JSON（含默认分隔空格、转义、tags 和
+lesson evidence）计费。沿用 Core 技能渲染器的保守规则，每个 UTF-8 字节计 1 个预算
+单位；这不是供应商实际 token 数，也不含消息框架开销。预算不足时只裁返回副本的
+`text`，省略号也计费；evidence 和其他元数据保持完整，连元数据和省略号都放不下
+时停止返回后续条目，保留排序前缀。数据库正文不变，`count` 是实际返回条数，
+小预算可以返回空列表。该规则不改变会话注入的字符预算或 evolver 的既有记账。
+
 ## 两层记忆（D40）
 
 | | `session` | `global` |
@@ -47,7 +54,14 @@ Vade 的**过程记忆**：存得住（两层、去重、冲突不覆盖、超�
 C-18 把 evolver 的写预算单独定义为 `evolve.session_char_limit`，若部署时提供了
 `EVOLVE_SESSION_CHAR_LIMIT`，写侧用后者（0/未设 = 跟随注入预算）。超过字符闸或
 200 条上限返回 **`MEMORY_FULL`**（可重试；evolver 当轮应合并/淘汰后重试），
-与「真的满了」的 `OVERLOADED` 区分。
+与「真的满了」的 `OVERLOADED` 区分。等于上限可写，超过上限的这一次即拒绝；
+重复记住相同内容保持幂等。演进写入最多重试一次：按评分从同一会话内选择必要数量的
+`source=evolve` 条目做可恢复归档，与新写入同一事务提交；保留显式记忆，空间不足时仍报告满额。
+
+Core 的 32 位小写十六进制会话标识只从受信任的 ctx、私有 RPC 和事件入口接收。
+存储继续使用 C-12 的 26 位 Crockford 键，保留前缀 01 编码全部 128 位；标准 ULID
+前缀 00 原样保留。内部保留标识不能直接作为外部 ID 传入；管理面及技能来源恢复为
+Core 原始值。忘记会话条目同样要求当前会话与条目匹配。
 
 ## 去重、冲突、淘汰
 
@@ -145,9 +159,12 @@ PYTHONPATH=src python -m memory_module --event session.closed \
   --args '{"session_id":"01..."}'
 ```
 
-连 core：
+连 core（在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 `../wheels`）：
 
 ```bash
+# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
+# Python 绑定和本机原生库；只用独立模式可省略 [core]。
+python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
 PYTHONPATH=src python -m memory_module --core wss://core:8443
 ```
 
@@ -194,7 +211,7 @@ M4a 已建好/提供（M4b 只调用，不改 `store.py`）：
 - `get_last_consolidate()` / `record_consolidate(kind, stats)`（`consolidate_run` 水位）
 - `MemoryRecord` / `StagingRecord` / `ArchiveRecord` 的字段见 C-12
 
-`evolve/` 空包已预置，manifest 也已声明 `role="evolve"`、
+`evolve/` 包含规则、调度与归并逻辑。manifest 声明 `role="evolve"`、
 `subscriptions=["session.turn","session.closed"]`、`injects=["session_id"]`。
 
 ### M4b 的模型连接（模块私有环境变量，不改 C-18）
@@ -217,15 +234,38 @@ embedder 的既有先例（`MEMORY_EMBEDDING_BASE_URL` 同样不在 `[memory]` s
 超时/重试/降级语义全部在 `evolve/llm.py` 的 `EvolveLLM` 里，`evolve/openai_compat.py`
 只负责「发一次非流式 POST，拿文本或抛错」。
 
+### 连接、授权与停机
+
+需使用同版本含 `subscribe_events` 的 SDK。默认不订阅、不运行演进调度器。
+仅当模块显式启用演进时，每次注册后才向 Core 请求两项订阅，并携带额外脱敏项；
+Core 的权限、白名单及脱敏仍是最终裁决。拒绝、部分授予或请求失败均不运行演进，
+普通记忆工具保持可用。全部授权后才启动一次启动补跑检查及每日 UTC 03:00 整理；
+断开时取消该连接的活动事件和调度任务，下次注册重新请求授权。
+`module/config` 的 `evolve_enabled=false` 会撤销本地订阅、取消调度器与活动事件，
+丢弃尚未整理的内存计数和回顾缓冲区，保留已保存的记忆及用量限制；普通记忆工具不受影响。
+`true` 不能覆盖本地选择，且须重新获得 Core 授权。`nudge_interval` 接受 5–50 间的整数，
+热更新已有回顾环形缓冲区长度，不重置计数器。用户纠正过的成功轨迹不生成技能。
+合格的技能只向 Core 发送 `skill/proposal`，进入人工审核，不批准、不执行、不自动重发。
+本地提案数量上限为 `MEMORY_EVOLVE_DAILY_BUDGET_SKILLS`（默认 5，范围 0–20，UTC 日）
+和 `MEMORY_EVOLVE_SESSION_BUDGET_SKILLS`（默认 1，范围 0–3，每会话）。任一为 0
+即不生成提案，不排队；这与日 token 预算的 0 表示不限不同。计数只保留在当前进程内。
+`--health --health-port 0` 只运行本机清单探活，不打开数据库、不连接模型或 Core。
+
+### 真实 Core 回环回归
+
+在包含 Core、本地编译的 C-01 Python 绑定、配套 Python SDK 及本模块的开发环境运行
+`python scripts/check_core_lifecycle.py`（上述源目录需在 `PYTHONPATH` 中）。
+脚本使用临时目录和密钥，仅绑定 `127.0.0.1` 随机端口。真实注册并订阅后，
+验证 Core 的 32 位十六进制会话 ID、上下文注入、私有读与跨会话隔离；三轮合成的
+笔记记录以实际的 `session.turn` 和 `session.closed` 交付，模拟模型只生成待审核草稿。
+最后验证热关闭后新事件不再送达；不调用真实模型，不安装技能。
+
 ## 已知限制
 
-1. **SDK 0.1 的私有 RPC/ctx 钩子缺口**：`vade_sdk.transport` 只分发
-   `tools/call`、`tools/cancel`、`module/drain`、`prompts/get`、`events/deliver`，
-   不会把 `memory/*` 方法交给模块，也不把 `params.ctx.session_id` 传给工具函数。
-   本模块已完整实现 `RpcDispatcher`、`handle_event`、`handle_tools_call`
-   （读 `ctx.session_id`），并全部有测试；等 SDK 增加一个 `on_rpc`/`ctx` 钩子即可接线。
-   在那之前，core 的 `read_session`/管理面无法端到端触达本模块——这是 SDK 缺口，
-   不是 dispatcher 缺口。
+1. **私有 RPC 与会话隔离**：匹配的 SDK 通过 `ModuleApp.on_rpc` 接入上面的 7 个方法；
+   它们不出现在模型工具列表中。会话标识来自 SDK 的 `current_call_context()`，
+   不接受同名工具入参。缺少上下文时，写会话记忆会返回 `PERMISSION_DENIED`。
+   客户端仍须通过 Core 的鉴权和管理面，不能直连这些私有方法。
 2. **单实例设计**：`concurrency="exclusive"`，全量向量读进内存（20,000 条上限，
    1536 维约 120 MB 的 float32 `array`；有 numpy 时矩阵化加速）。多 core 共享不要
    直接复用，需要远程 backend。

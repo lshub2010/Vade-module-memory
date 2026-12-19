@@ -10,7 +10,8 @@ requires-python = ">=3.10"
 dependencies = ["vade-sdk==0.2.*"]
 
 [project.optional-dependencies]
-core = ["vade-sdk[core]==0.1.*"]
+# The base dependency above already pins the SDK version.
+core = ["vade-sdk[core]"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }

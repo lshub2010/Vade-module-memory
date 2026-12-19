@@ -3,12 +3,12 @@
 The only path from candidate to fact (M4b §七). The rules are deliberately
 conservative:
 
-* group by `(kind, namespace)`; within a group, cosine > 0.92 joins a cluster;
+* group by `(kind, namespace)`; cluster facts by cosine > 0.92 and lessons by locator;
 * `fact` / `preference` need **two distinct sessions** in `seen_sessions`
   before they may enter `global`; one session stays in `staging` and is
   invisible to `recall`;
 * `lesson` needs one session plus non-empty `evidence`, gets
-  `confidence = min(cluster mean, lesson_confidence_floor)` and
+  `confidence = min(cluster mean, lesson_confidence_floor, 0.6)` and
   `verified_at = NULL`; lessons never supersede each other, they accumulate;
 * a new fact/preference that is > 0.90 similar to an existing global row in
   the same namespace **and** contains a negation word supersedes the old row
@@ -154,21 +154,14 @@ def _representative_lesson(members: Sequence[StagingRecord]) -> StagingRecord:
     )
 
 
-def _merge_evidence(members: Sequence[StagingRecord]) -> dict[str, Any] | None:
-    items: list[dict[str, Any]] = []
-    for row in sorted(members, key=lambda item: (int(item.created_at), item.id)):
-        evidence = row.evidence if isinstance(row.evidence, dict) else None
-        if not evidence:
-            continue
-        if evidence not in items:
-            items.append(evidence)
-    if not items:
-        return None
-    if len(items) == 1:
-        return dict(items[0])
-    merged = dict(items[0])
-    merged["items"] = items
-    return merged
+def _lesson_clusters(rows: Sequence[StagingRecord]) -> list[list[StagingRecord]]:
+    """One result per C-12 Evidence. Never merge distinct proof into extra keys."""
+    groups: dict[tuple[str, ...], list[StagingRecord]] = {}
+    for row in rows:
+        evidence = row.evidence or {}
+        key = tuple(str(evidence.get(k) or "") for k in ("turn_id", "tool", "result_digest"))
+        groups.setdefault(key if all(key) else (row.id,), []).append(row)
+    return list(groups.values())
 
 
 def _hydrate(
@@ -352,7 +345,10 @@ def consolidate(
     if rows:
         _hydrate(backend, rows, embedder, log)
         for (member_kind, namespace), group in _group(rows).items():
-            for members in _cluster(group, cluster_threshold):
+            clusters = (
+                _lesson_clusters(group) if member_kind == "lesson" else _cluster(group, cluster_threshold)
+            )
+            for members in clusters:
                 stats.clusters += 1
                 if member_kind == "lesson":
                     _consolidate_lesson(
@@ -426,15 +422,18 @@ def _consolidate_lesson(
     stats: ConsolidateStats,
     log: logging.Logger,
 ) -> None:
-    evidence = _merge_evidence(members)
     rep = _representative_lesson(members)
+    evidence = (
+        {key: rep.evidence.get(key) for key in ("turn_id", "tool", "result_digest", "claim")}
+        if rep.evidence else None
+    )
     if not evidence or rep.embedding is None:
         # No locatable evidence means no lesson (M4b §七); keep the row around
         # so a later pass with embeddings can still use it.
         stats.dropped += 1
         return
     confidence = min(
-        _mean(row.confidence for row in members), settings.lesson_confidence_floor
+        _mean(row.confidence for row in members), settings.lesson_confidence_floor, 0.6
     )
     new_id, created = _promote_lesson(
         backend, rep, namespace, evidence, confidence, now, log

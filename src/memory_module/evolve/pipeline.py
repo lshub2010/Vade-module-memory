@@ -27,7 +27,8 @@ from ..store import ULID_RE, MemoryBackend, MemoryRecord, content_hash
 from . import rules
 from .config import DEFAULT_NAMESPACE, EvolveSettings
 from .consolidate import ConsolidateStats, consolidate
-from .llm import LlmCallable
+from .lessons import corrected, failed
+from .llm import DailyBudget, LlmCallable
 from .review import TurnReviewer
 from .scheduler import ConsolidateScheduler
 from .summarize import SessionSummarizer, SummaryOutcome
@@ -63,6 +64,9 @@ class EvolvePipeline:
             getattr(memory_settings, "effective_session_write_char_limit", settings.session_char_limit)
         )
         self.write_limit = min(settings.session_char_limit, memory_limit)
+        # One local ledger per pipeline, not per model trigger or session.
+        # Consolidate is deterministic today and does not invoke an LLM.
+        self.token_budget = DailyBudget(settings.daily_token_budget, self._clock)
         self.reviewer = TurnReviewer(
             backend,
             settings,
@@ -72,6 +76,7 @@ class EvolvePipeline:
             namespace=namespace,
             logger=self._log,
             timeout_s=timeout_s,
+            token_budget=self.token_budget,
         )
         self.summarizer = SessionSummarizer(
             backend,
@@ -83,6 +88,7 @@ class EvolvePipeline:
             namespace=namespace,
             logger=self._log,
             timeout_s=timeout_s,
+            token_budget=self.token_budget,
             memory_write_limit=self.write_limit,
         )
         self.scheduler = ConsolidateScheduler(
@@ -95,6 +101,12 @@ class EvolvePipeline:
         )
         self._last_turn: dict[str, str] = {}
         self._negative_turns: dict[str, set[str]] = {}
+
+    def forget_sessions(self) -> None:
+        """Drop only transient input on revocation, never stored memories or budgets."""
+        self.reviewer.forget_all()
+        self._last_turn.clear()
+        self._negative_turns.clear()
 
     def set_llm(self, llm: LlmCallable | None) -> None:
         """Rebind every model consumer built at construction (RFC-0018).
@@ -134,7 +146,8 @@ class EvolvePipeline:
         extraction = rules.extract_from_payload(data)
         written = 0
         dropped = 0
-        for candidate in extraction.candidates:
+        candidates = () if failed(data) or corrected(data) else extraction.candidates
+        for candidate in candidates:
             text = candidate.text[: self.write_limit].strip()
             if not text:
                 continue
@@ -164,7 +177,7 @@ class EvolvePipeline:
                 embedding=vector,
             )
             try:
-                self.backend.put(rec)
+                self.backend.put_evolved(rec)
             except MemoryFailure as exc:
                 dropped += 1
                 self._log.warning("evolve_degraded trigger=turn_end reason=%s", exc.code)
@@ -174,6 +187,7 @@ class EvolvePipeline:
         previous = self._last_turn.get(session_id)
         if extraction.negative_feedback and previous is not None:
             self._negative_turns.setdefault(session_id, set()).add(previous)
+            self.reviewer.mark_negative(session_id, previous)
         turn_id = data.get("turn_id")
         if isinstance(turn_id, str) and turn_id:
             self._last_turn[session_id] = turn_id
@@ -188,6 +202,22 @@ class EvolvePipeline:
             "review": review.as_dict(),
         }
 
+    def with_feedback(self, session_id: str, turns: list[Any]) -> list[Any]:
+        """A user correction overrides Core's inferred negative=false.
+
+        The close event reports terminal status, not corrections recognized
+        by our rules on the next turn. Never mutate the received transcript.
+        """
+        flagged = self._negative_turns.get(session_id)
+        if not flagged:
+            return turns
+        return [
+            {**turn, "negative": True}
+            if isinstance(turn, Mapping) and str(turn.get("turn_id")) in flagged
+            else turn
+            for turn in turns
+        ]
+
     async def on_session_closed(self, payload: Mapping[str, Any] | None) -> dict[str, Any]:
         """`session_close`: summary + staging candidates, gated by turn count."""
         if not self.settings.enabled:
@@ -199,19 +229,8 @@ class EvolvePipeline:
             self._log.warning("evolve_degraded trigger=session_close reason=invalid_session_id")
             return {"status": "ignored"}
 
-        turns = data.get("turns")
-        flagged = self._negative_turns.get(session_id, set())
-        if isinstance(turns, list) and flagged:
-            merged: list[Any] = []
-            for turn in turns:
-                if isinstance(turn, Mapping):
-                    item = dict(turn)
-                    if item.get("turn_id") in flagged and "negative" not in item:
-                        item["negative"] = True
-                    merged.append(item)
-                else:
-                    merged.append(turn)
-            data["turns"] = merged
+        if isinstance(data.get("turns"), list):
+            data["turns"] = self.with_feedback(session_id, data["turns"])
 
         try:
             outcome: SummaryOutcome = await self.summarizer.on_session_close(data)

@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from ..store import ULID_RE
 from .config import EvolveSettings
+from .lessons import corrected
 from .pipeline import EvolvePipeline
 from .skillgen import SkillGenerator
 
@@ -53,11 +54,37 @@ class EvolveWorker:
         self.pipeline = pipeline
         self.settings = settings
         self.skillgen = skillgen
+        if skillgen is not None and pipeline is not None:
+            skillgen.bind_token_budget(pipeline.token_budget)
         self._propose = propose
         self._catalog = catalog or (lambda: ())
         self._log = logger or _log
         #: Per-session counters only — `turn_id`, state and tool tallies.
         self._counters: dict[str, list[dict[str, Any]]] = {}
+
+    def bind_revision_catalog(self, source: Callable[[], Any]) -> None:
+        """Opt-in metadata source, evaluated only inside a close handler."""
+        self._catalog = source
+
+    def bind_proposal_sink(self, sink: ProposalSink) -> None:
+        """Preserve explicitly injected sinks; live services use the SDK."""
+        if self._propose is None:
+            self._propose = sink
+
+    def forget_sessions(self) -> None:
+        self._counters.clear()
+        self.pipeline.forget_sessions()
+
+    async def while_subscribed(self) -> None:
+        try:
+            await self.pipeline.scheduler.run_forever()
+        finally:
+            self.forget_sessions()
+
+    def update_review_interval(self, settings: EvolveSettings) -> None:
+        self.settings = settings
+        self.pipeline.settings = settings
+        self.pipeline.reviewer.reconfigure(settings)
 
     def set_llm(self, llm: Any) -> None:
         """Rebind every model consumer after a hot config change (RFC-0018)."""
@@ -106,13 +133,17 @@ class EvolveWorker:
         turns = data.get("turns")
         if not isinstance(turns, list):
             turns = self._counters.get(session_id, [])
-        result = await self.pipeline.on_session_closed({**dict(data), "turns": turns})
-
-        proposal = None
-        if self.skillgen is not None:
-            proposal = await self._skill_evolve(session_id, turns)
-        self._counters.pop(session_id, None)
-        return {**dict(result or {}), "skill_proposal": proposal}
+        # Merge rule-detected corrections before on_session_closed discards
+        # its transient state, so both summary and proposal use the same gate.
+        turns = self.pipeline.with_feedback(session_id, turns)
+        try:
+            result = await self.pipeline.on_session_closed({**dict(data), "turns": turns})
+            proposal = None
+            if self.skillgen is not None and not result.get("negative_feedback"):
+                proposal = await self._skill_evolve(session_id, turns)
+            return {**dict(result or {}), "skill_proposal": proposal}
+        finally:
+            self._counters.pop(session_id, None)
 
     async def _skill_evolve(self, session_id: str, turns: Any) -> dict[str, Any] | None:
         generator = self.skillgen
@@ -161,7 +192,7 @@ class EvolveWorker:
                 "state": str(data.get("state") or ""),
                 "tool_calls": calls,
                 "negative": bool(data.get("negative")),
-                "self_corrected": bool(data.get("self_corrected")),
+                "self_corrected": corrected(data),
             }
         )
         # Bound the buffer: only the tail can still matter, and an unbounded

@@ -84,6 +84,32 @@ _LITTLE_ENDIAN = sys.byteorder == "little"
 
 
 # --------------------------------------------------------------------------- ids
+def storage_session_id(raw: str) -> str:
+    """Map an authenticated Core session ID onto the C-12 storage key.
+
+    A canonical 128-bit ULID starts with 0..7. Reserve the otherwise unused
+    01 prefix of a 130-bit Crockford key for Core's lowercase UUID hex. Keep
+    all 128 bits: no truncation, hashing, case folding or namespace fallback.
+    Only the service boundary calls this; never accept an encoded key on wire.
+    """
+    if isinstance(raw, str) and ULID_RE.fullmatch(raw) and raw[0] in "01234567":
+        return raw
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{32}", raw):
+        raise MemoryFailure("INVALID_ARGUMENT", "expected a canonical ULID or Core session id")
+    value = (1 << 128) | int(raw, 16)
+    return "".join(_CROCKFORD[(value >> shift) & 31] for shift in range(125, -1, -5))
+
+
+def wire_session_id(key: str) -> str:
+    """Reverse only the reserved storage prefix for admin/provenance links."""
+    if not key or key[0] not in "89ABCDEF" or not ULID_RE.fullmatch(key):
+        return key
+    value = 0
+    for char in key:
+        value = (value << 5) | _CROCKFORD.index(char)
+    return f"{value - (1 << 128):032x}"
+
+
 def new_ulid(timestamp_ms: int | None = None) -> str:
     """A 26-character Crockford-base32 ULID (48-bit ms + 80 random bits)."""
     value = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
@@ -216,6 +242,7 @@ class MemoryBackend(Protocol):
 
     def put(self, rec: MemoryRecord, vec: Sequence[float] | None = None) -> str: ...
     def put_with_vector(self, rec: MemoryRecord, vec: Sequence[float]) -> str: ...
+    def put_evolved(self, rec: MemoryRecord) -> str: ...
     def find_by_hash(
         self, layer: str, session_id: str, namespace: str, digest: str
     ) -> MemoryRecord | None: ...
@@ -239,6 +266,16 @@ class MemoryBackend(Protocol):
     def admin_archive(self, mem_id: str, reason: str, by: str) -> bool: ...
     def admin_restore(self, mem_id: str, by: str) -> bool: ...
     def admin_stats(self) -> dict[str, Any]: ...
+    def stage_lesson_once(
+        self,
+        text: str,
+        namespace: str,
+        session_id: str,
+        embedding: list[float] | None,
+        confidence: float,
+        *,
+        evidence: dict[str, Any],
+    ) -> bool: ...
     def staging_put(
         self,
         text: str,
@@ -371,6 +408,7 @@ class SqliteBackend:
         self.path = Path(settings.db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._evolve_ceiling: int | None = None
         self._conn = sqlite3.connect(
             str(self.path), check_same_thread=False, isolation_level=None, timeout=30.0
         )
@@ -611,6 +649,19 @@ class SqliteBackend:
             )
         return removed
 
+    def tighten_evolved_limit(self, limit: int) -> int:
+        """Limit future evolved rows only. Never evict on configuration."""
+        if type(limit) is not int or not 600 <= limit <= 20_000:
+            raise ValueError("invalid evolved session limit")
+        with self._lock:
+            local = self.settings.effective_session_write_char_limit
+            self._evolve_ceiling = min(self._evolve_ceiling or local, local, limit)
+            return self._evolve_ceiling
+
+    def _session_limit_locked(self, rec: MemoryRecord) -> int:
+        local = self.settings.effective_session_write_char_limit
+        return min(local, self._evolve_ceiling or local) if rec.source == "evolve" else local
+
     def _ensure_session_space_locked(self, rec: MemoryRecord) -> None:
         now = int(self._clock())
         rows = self._conn.execute(
@@ -625,15 +676,14 @@ class SqliteBackend:
                 "merge or forget something in this turn and retry",
             )
         used = sum(len(str(row["text"])) for row in rows)
-        # The write gate checks the *already stored* budget (M4a §六 test 14:
-        # 4 x 40 chars under a 100-char limit fails on the 4th write). The
-        # injection side is strict: read_session never returns more than the
-        # configured budget, so a final overshoot cannot inflate the prompt.
-        if len(rec.text) > self.settings.effective_session_write_char_limit or used >= self.settings.effective_session_write_char_limit:
+        # FR-13.21: refuse the write that would cross the ceiling, not
+        # the one after it. Exact fits are legal.
+        limit = self._session_limit_locked(rec)
+        if used + len(rec.text) > limit:
             raise MemoryFailure(
                 "MEMORY_FULL",
                 f"session memory already uses {used} characters "
-                f"(limit {self.settings.effective_session_write_char_limit}); "
+                f"(limit {limit}); "
                 "merge or forget something in this turn and retry",
             )
 
@@ -707,8 +757,56 @@ class SqliteBackend:
             )
         return self.put_with_vector(rec, rec.embedding)
 
+    def put_evolved(self, rec: MemoryRecord) -> str:
+        """One regular attempt, then at most one atomic quota recovery (AC-65)."""
+        if rec.source != "evolve" or rec.layer != "session" or rec.namespace or rec.embedding is None:
+            raise MemoryFailure("INVALID_ARGUMENT", "expected an evolved session memory")
+        try:
+            return self.put(rec)
+        except MemoryFailure as exc:
+            if exc.code != "MEMORY_FULL":
+                raise
+        return self._store_vector(rec, rec.embedding, recover_session=True)
+
+    def _recover_session_locked(self, rec: MemoryRecord, now: int) -> list[MemoryRecord]:
+        """Archive only auto-generated rows from this same session.
+
+        Plan before modifying anything. The caller owns the transaction, so
+        failed retries leave both old memories and their vectors intact.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM memories WHERE layer='session' AND namespace='' AND session_id=? "
+            "AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            (rec.session_id, now),
+        ).fetchall()
+        left = len(rows)
+        chars = sum(len(row["text"]) for row in rows) + len(rec.text)
+        limit = self._session_limit_locked(rec)
+        capacity = self.settings.session_capacity
+        eligible = [_row_to_record(row) for row in rows if row["source"] == "evolve"]
+        eligible.sort(key=lambda item: (self.score(item, now), item.created_at, item.id))
+        plan = []
+        for item in eligible:
+            if left < capacity and chars <= limit:
+                break
+            plan.append(item)
+            left -= 1
+            chars -= len(item.text)
+        if left >= capacity or chars > limit:
+            raise MemoryFailure("MEMORY_FULL", "session cannot fit new memory without displacing user data")
+        removed = []
+        for item in plan:
+            archived = self._archive_sql_locked(item.id, "quota", "evolve", now)
+            if archived is None:
+                raise MemoryFailure("MEMORY_FULL", "session quota recovery failed")
+            removed.append(archived)
+        return removed
+
     def put_with_vector(self, rec: MemoryRecord, vec: Sequence[float]) -> str:
-        """Store a record and its already-computed vector as one operation."""
+        return self._store_vector(rec, vec, recover_session=False)
+
+    def _store_vector(self, rec: MemoryRecord, vec: Sequence[float], *, recover_session: bool) -> str:
+        """Write and any necessary reversible eviction share one transaction."""
         rec = self._validate_record(rec)
         try:
             vector = check_vector(vec, self.dim, where="memory vector")
@@ -735,23 +833,21 @@ class SqliteBackend:
                 existing = self._find_id_hash_locked(
                     rec.layer, rec.session_id, rec.namespace, rec.content_hash
                 )
+                if existing is not None and existing in self._records:
+                    return existing
+                if rec.layer == "global":
+                    removed = self._ensure_global_space_locked()
+                else:
+                    if recover_session:
+                        removed = self._recover_session_locked(rec, now)
+                    self._ensure_session_space_locked(rec)
                 if existing is not None:
-                    if existing in self._records:
-                        return existing
                     # Re-remembering content that was soft-deleted before its
                     # 7-day purge must not issue a physical DELETE (M4a §七).
                     # Revive the archived row and keep its archive audit copy.
                     rec.id = existing
-                    if rec.layer == "global":
-                        removed = self._ensure_global_space_locked()
-                    else:
-                        self._ensure_session_space_locked(rec)
                     self._revive_locked(rec, blob)
                 else:
-                    if rec.layer == "global":
-                        removed = self._ensure_global_space_locked()
-                    else:
-                        self._ensure_session_space_locked(rec)
                     self._insert_locked(rec, blob)
             for old in removed:
                 self._forget_from_memory(old.id)
@@ -937,7 +1033,8 @@ class SqliteBackend:
             used = 0
             out: list[MemoryRecord] = []
             for rec in rows:
-                size = len(rec.text)
+                # Core joins rows with a newline; count it in the exposed budget.
+                size = len(rec.text) + int(bool(out))
                 if used + size > budget:
                     # Budget injection is a prefix, not "all 200 every turn"
                     # (AMEND-19/D79). The cut items remain reachable through
@@ -1138,6 +1235,8 @@ class SqliteBackend:
                 removed: list[MemoryRecord] = []
                 if str(row["layer"]) == "global":
                     removed = self._ensure_global_space_locked()
+                else:
+                    self._ensure_session_space_locked(_row_to_record(row))
                 self._conn.execute("UPDATE memories SET deleted_at=NULL WHERE id=?", (mem_id,))
             for old in removed:
                 if old.id != mem_id:
@@ -1173,6 +1272,40 @@ class SqliteBackend:
             }
 
     # --------------------------------------------------------------- staging
+    def stage_lesson_once(
+        self,
+        text: str,
+        namespace: str,
+        session_id: str,
+        embedding: list[float] | None,
+        confidence: float,
+        *,
+        evidence: dict[str, Any],
+    ) -> bool:
+        """Review and close must not teach two paraphrases of one observation.
+
+        Match the exact locator, never a claim or a fuzzy embedding. Recheck
+        promoted lessons too: consolidation can run between review and close.
+        """
+        def matches(row: StagingRecord | MemoryRecord) -> bool:
+            return (
+                row.kind == "lesson" and row.namespace == namespace
+                and isinstance(row.evidence, dict)
+                and all(row.evidence.get(k) == evidence[k] for k in ("turn_id", "tool", "result_digest"))
+            )
+
+        with self._lock:
+            if any(matches(row) for row in self._records.values()):
+                return False
+            body = content_hash("staging", "", namespace, text)
+            for row in self.staging_list(namespace):
+                if matches(row) or (row.kind == "lesson" and row.content_hash == body):
+                    return False
+            self.staging_put(
+                text, namespace, session_id, embedding, confidence, kind="lesson", evidence=evidence
+            )
+            return True
+
     def staging_put(
         self,
         text: str,
