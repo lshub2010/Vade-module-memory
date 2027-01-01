@@ -14,19 +14,19 @@ log `evolve_degraded` and return — `turn_end` is never blocked.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from ..errors import MemoryFailure
 from ..store import ULID_RE, MemoryBackend, content_hash
 from ..tools import estimate_tokens
 from .config import DEFAULT_NAMESPACE, LESSON_NAMESPACE, EvolveSettings
-from .llm import EvolveLLM, LlmCallable
+from .lessons import Observation, corrected, failed, lesson_row, observations
+from .llm import DailyBudget, EvolveLLM, LlmCallable
 
 __all__ = [
     "Skeleton",
@@ -39,6 +39,9 @@ __all__ = [
 
 MAX_CANDIDATES = 3
 MAX_PROMPT_TOKENS = 1500
+MAX_SKELETON_TOKENS = 120
+# EvolveLLM appends a 200-character parse error and a fixed retry instruction.
+_RETRY_RESERVE = 80
 MAX_TOOL_NAMES = 6
 MAX_SKELETON_SENTENCE = 80
 MAX_CANDIDATE_CHARS = 500
@@ -62,7 +65,7 @@ _REVIEW_PROMPT = """你是记忆系统的旁路复盘器。输入只有最近若
 JSON 形状：
 {"candidates":[{"text":"...","kind":"fact|preference","importance":4}],
  "lesson":{"when":"...","do":"...","pitfall":"...","verify":"...",
-           "evidence":{"turn_id":"...","tool":"...","result_digest":"sha256:...","claim":"..."}},
+           "evidence":{"turn_id":"...","tool":"...","claim":"..."}},
  "summary_delta":"..."}
 
 轮次骨架：
@@ -79,6 +82,9 @@ class Skeleton:
     first_sentence: str = ""
     last_sentence: str = ""
     error_flag: bool = False
+    # Local join keys only, never part of the six-field LLM projection.
+    observed: tuple[Observation, ...] = field(default=(), repr=False)
+    failed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,23 +151,45 @@ def build_skeleton(payload: Mapping[str, Any]) -> Skeleton:
             if not isinstance(call, Mapping):
                 continue
             name = call.get("tool") or call.get("name")
-            if isinstance(name, str) and name and name not in tool_names and len(tool_names) < MAX_TOOL_NAMES:
+            if (isinstance(name, str) and 0 < len(name) <= 128
+                    and name not in tool_names and len(tool_names) < MAX_TOOL_NAMES):
                 tool_names.append(name)
             if call.get("ok") is False:
                 error_flag = True
 
     state = payload.get("state")
-    state = state if isinstance(state, str) and state else "unknown"
+    state = state if isinstance(state, str) and 0 < len(state) <= 32 else "unknown"
     error_flag = error_flag or state in ("failed", "interrupted") or bool(payload.get("error_flag"))
     turn_id = payload.get("turn_id")
-    return Skeleton(
-        turn_id=turn_id if isinstance(turn_id, str) else "",
+    frame = Skeleton(
+        turn_id=turn_id if isinstance(turn_id, str) and len(turn_id) <= 128 else "",
         state=state,
         tool_names=tuple(tool_names),
-        first_sentence=first,
-        last_sentence=last,
         error_flag=error_flag,
+        failed=failed(payload) or corrected(payload),
     )
+
+    def fits(item: Skeleton) -> bool:
+        return estimate_tokens(json.dumps(item.to_dict(), ensure_ascii=False)) <= MAX_SKELETON_TOKENS
+
+    # Measure the actual escaped representation. Never truncate an identifier
+    # into a different valid identifier. If necessary drop optional names first.
+    while frame.tool_names and not fits(frame):
+        frame = replace(frame, tool_names=frame.tool_names[:-1])
+    if not fits(frame):
+        frame = replace(frame, turn_id="", state="unknown")
+    frame = replace(frame, observed=observations(payload, frame.to_dict()))
+    full = replace(frame, first_sentence=first, last_sentence=last)
+    if fits(full):
+        return full
+    low, high = 0, max(len(first), len(last))
+    while low < high:
+        n = (low + high + 1) // 2
+        if fits(replace(frame, first_sentence=first[:n], last_sentence=last[:n])):
+            low = n
+        else:
+            high = n - 1
+    return replace(frame, first_sentence=first[:low], last_sentence=last[:low])
 
 
 def _validate_review(payload: Mapping[str, Any]) -> None:
@@ -178,53 +206,6 @@ def _validate_review(payload: Mapping[str, Any]) -> None:
         raise ValueError("summary_delta must be a string")
 
 
-def _lesson_text(item: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Flatten a lesson into row text while keeping the locator in evidence.
-
-    `when/do/pitfall/verify` are the lesson body; `turn_id/tool/claim` are what
-    makes it auditable. A lesson without a locator is dropped (M4b §八: "证据
-    可定位"), which is why the four sections are added *after* the locator
-    check instead of making every lesson look evidenced.
-    """
-    when = str(item.get("when") or "").strip()
-    do = str(item.get("do") or "").strip()
-    pitfall = str(item.get("pitfall") or "").strip()
-    verify = str(item.get("verify") or "").strip()
-    if not (do or pitfall or verify):
-        return "", {}
-
-    raw = item.get("evidence")
-    locator = (
-        {str(key): value for key, value in raw.items() if value not in (None, "", [], {})}
-        if isinstance(raw, Mapping)
-        else {}
-    )
-    if not locator:
-        return "", {}
-
-    head = f"当{when}时" if when and not when.endswith("时") else when
-    text = "，".join(part for part in (head, do) if part)
-    if pitfall:
-        text = f"{text}；注意：{pitfall}" if text else f"注意：{pitfall}"
-    if verify:
-        text = f"{text}；验证：{verify}" if text else f"验证：{verify}"
-
-    evidence = dict(locator)
-    for key, value in (("when", when), ("do", do), ("pitfall", pitfall), ("verify", verify)):
-        if value:
-            evidence.setdefault(key, value)
-    # C-12 `Evidence` requires all four keys; the reviewer never receives the
-    # raw tool result, so a missing digest is derived from the claim (stable,
-    # content-addressed) rather than invented. turn/tool/claim stay mandatory.
-    for key in ("turn_id", "tool", "claim"):
-        if not str(evidence.get(key) or "").strip():
-            return "", {}
-    if not str(evidence.get("result_digest") or "").strip():
-        digest = hashlib.sha256(str(evidence["claim"]).encode("utf-8")).hexdigest()
-        evidence["result_digest"] = f"sha256:{digest[:32]}"
-    return _clip(text, MAX_CANDIDATE_CHARS), evidence
-
-
 class TurnReviewer:
     """Per-session skeleton ring buffer + the review call."""
 
@@ -239,13 +220,16 @@ class TurnReviewer:
         namespace: str = DEFAULT_NAMESPACE,
         logger: logging.Logger | None = None,
         timeout_s: float = 30.0,
+        token_budget: DailyBudget | None = None,
     ) -> None:
         self.backend = backend
         self.settings = settings
         self.embedder = embedder
         self.namespace = namespace
         self._log = logger or _log
-        self._llm = EvolveLLM(llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log)
+        self._llm = EvolveLLM(
+            llm, settings, clock=clock, timeout_s=timeout_s, logger=self._log, budget=token_budget
+        )
         self._buffers: dict[str, deque[Skeleton]] = {}
         self._counts: dict[str, int] = {}
         self._summaries: dict[str, str] = {}
@@ -259,6 +243,22 @@ class TurnReviewer:
 
     def rolling_summary(self, session_id: str) -> str:
         return self._summaries.get(session_id, "")
+
+    def reconfigure(self, settings: EvolveSettings) -> None:
+        """Resize existing rings without resetting counters or budget state."""
+        self.settings = settings
+        for sid, buffer in self._buffers.items():
+            self._buffers[sid] = deque(buffer, maxlen=settings.nudge_interval)
+
+    def mark_negative(self, session_id: str, turn_id: str) -> None:
+        for index, item in enumerate(self._buffers.get(session_id, ())):
+            if item.turn_id == turn_id:
+                self._buffers[session_id][index] = replace(item, failed=True, error_flag=True)
+
+    def forget_all(self) -> None:
+        self._buffers.clear()
+        self._counts.clear()
+        self._summaries.clear()
 
     def forget(self, session_id: str) -> None:
         self._buffers.pop(session_id, None)
@@ -293,7 +293,17 @@ class TurnReviewer:
         if buffer is None:
             buffer = deque(maxlen=self.settings.nudge_interval)
             self._buffers[session_id] = buffer
-        buffer.append(build_skeleton(data))
+        skeleton = build_skeleton(data)
+        hidden = set(self.settings.redact)
+        if "user_text" in hidden:
+            skeleton = replace(skeleton, first_sentence="", last_sentence="")
+        if hidden.intersection({"tool_calls", "tool_names", "tool"}):
+            skeleton = replace(skeleton, tool_names=(), observed=())
+        if "turn_id" in hidden:
+            skeleton = replace(skeleton, turn_id="", observed=())
+        if "result_digest" in hidden:
+            skeleton = replace(skeleton, observed=())
+        buffer.append(skeleton)
         count = self._counts.get(session_id, 0) + 1
         self._counts[session_id] = count
         if count % self.settings.nudge_interval != 0:
@@ -308,7 +318,7 @@ class TurnReviewer:
         # rule assumes the default).
         kept = list(skeletons)
         prompt = self._build_prompt(kept)
-        while len(kept) > 1 and estimate_tokens(prompt) > MAX_PROMPT_TOKENS:
+        while len(kept) > 1 and estimate_tokens(prompt) > MAX_PROMPT_TOKENS - _RETRY_RESERVE:
             kept = kept[1:]
             prompt = self._build_prompt(kept)
         result = await self._llm.json_call(prompt, validate=_validate_review, label="turn_review")
@@ -328,7 +338,8 @@ class TurnReviewer:
         deduped = 0
         dropped = 0
 
-        raw_candidates = payload.get("candidates") or []
+        impaired = any(item.failed for item in skeletons)
+        raw_candidates = [] if impaired else payload.get("candidates") or []
         for item in list(raw_candidates)[:MAX_CANDIDATES]:
             if not isinstance(item, Mapping):
                 dropped += 1
@@ -368,30 +379,31 @@ class TurnReviewer:
 
         lessons = 0
         lesson = payload.get("lesson")
-        if isinstance(lesson, Mapping):
-            text, evidence = _lesson_text(lesson)
-            if not text or not evidence:
+        if isinstance(lesson, Mapping) and (not impaired or self.settings.failure_learning):
+            observed = [
+                obs for item in kept if not impaired or item.failed for obs in item.observed
+            ]
+            row = lesson_row(lesson, observed)
+            if row is None:
                 dropped += 1
             else:
-                digest = content_hash("staging", "", LESSON_NAMESPACE, text)
-                if ("lesson", LESSON_NAMESPACE, digest) in existing:
-                    deduped += 1
+                text, evidence = row
+                try:
+                    staged = self.backend.stage_lesson_once(
+                        text,
+                        LESSON_NAMESPACE,
+                        session_id,
+                        self._embed(text),
+                        min(REVIEW_CONFIDENCE, self.settings.lesson_confidence_floor),
+                        evidence=evidence,
+                    )
+                except MemoryFailure:
+                    dropped += 1
                 else:
-                    try:
-                        self.backend.staging_put(
-                            text,
-                            LESSON_NAMESPACE,
-                            session_id,
-                            self._embed(text),
-                            min(REVIEW_CONFIDENCE, self.settings.lesson_confidence_floor),
-                            kind="lesson",
-                            evidence=evidence,
-                        )
-                    except MemoryFailure:
-                        dropped += 1
-                    else:
-                        existing.add(("lesson", LESSON_NAMESPACE, digest))
+                    if staged:
                         lessons = 1
+                    else:
+                        deduped += 1
 
         delta = payload.get("summary_delta")
         if isinstance(delta, str):
