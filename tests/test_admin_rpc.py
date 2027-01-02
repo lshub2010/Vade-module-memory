@@ -530,3 +530,150 @@ def test_apply_config_clears_the_client_when_the_endpoint_is_emptied(tmp_path):
     # calling a decommissioned upstream.
     assert service.worker.pipeline.reviewer._llm._call is None
     assert service.handle_rpc("memory/admin_stats", {})["evolve"]["configured"] is False
+
+
+def test_wire_paging_reuses_backend_cursor_without_skips_or_truncating_rows(tmp_path):
+    from memory_module.wire import MAX_RESULT_BYTES, wire_bytes
+
+    service, _ = make_service(tmp_path)
+    expected = {}
+    try:
+        for i in range(13):
+            text = f"{i}:" + ('🌍"\\\n' * 1800)
+            row = service.call_tool("remember", {"text": text})
+            expected[row["id"]] = text
+        seen = []
+        page = {}
+        while True:
+            page = service.handle_rpc("memory/admin_list", {
+                "status": "active", "limit": 200, "cursor": page.get("next_cursor"),
+            })
+            assert wire_bytes(page) <= MAX_RESULT_BYTES
+            assert 0 < len(page["items"]) < len(expected)
+            for row in page["items"]:
+                assert expected[row["id"]] == row["text"]
+                assert row["id"] not in seen
+                seen.append(row["id"])
+            if not page["next_cursor"]:
+                break
+        assert seen == list(reversed(expected))
+    finally:
+        service.close()
+
+
+def test_read_session_wire_budget_includes_large_tags_and_preserves_order(tmp_path):
+    from memory_module.wire import MAX_RESULT_BYTES, wire_bytes
+
+    service, _ = make_service(tmp_path)
+    sid = new_ulid()
+    tags = [f"{i:02}" + "🌗" * 30 for i in range(16)]
+    try:
+        for i in range(40):
+            service.call_tool("remember", {"scope": "session", "text": f"标签 {i}", "tags": tags}, session_id=sid)
+        ranked = service.backend.read_session(sid, 50)
+        assert len(ranked) == 40
+        page = service.handle_rpc("memory/read_session", {"session_id": sid})
+        assert wire_bytes(page) <= MAX_RESULT_BYTES
+        rows = page["items"]
+        assert 0 < len(rows) < len(ranked)
+        assert [row["id"] for row in rows] == [r.id for r in ranked[:len(rows)]]
+        assert all(row["tags"] == tags for row in rows)
+        assert len(service.backend.read_session(sid, 50)) == 40
+    finally:
+        service.close()
+
+
+def test_admin_cannot_claim_success_for_a_single_overlarge_legacy_item(tmp_path):
+    import json
+
+    from memory_module.store import MemoryRecord
+
+    service, _ = make_service(tmp_path)
+    try:
+        evidence = {"turn_id": new_ulid(), "tool": "review", "result_digest": "sha256:123",
+                    "claim": "覆核" * 12_000}
+        mid = service.backend.put(MemoryRecord(
+            "", "global", "agent:lessons", "", "须复核", kind="lesson",
+            evidence={**evidence, "claim": "覆核"}, embedding=[1.0] * 8,
+        ))
+        # Current validation rejects this shape. Model a pre-fix SQLite
+        # record explicitly and reopen the fixture, not the public write path.
+        service.backend._conn.execute("UPDATE memories SET evidence=? WHERE id=?",
+                                      (json.dumps(evidence), mid))
+        service.close()
+        service, _ = make_service(tmp_path)
+        for method, args in (("memory/admin_list", {}), ("memory/admin_get", {"id": mid})):
+            with pytest.raises(MemoryFailure) as error:
+                service.handle_rpc(method, args)
+            assert error.value.code == "PAYLOAD_TOO_LARGE"
+        assert service.backend.get(mid).evidence == evidence
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("value", [{}, {"o": True}, {"o": 1.5}, {"o": 2**70}, {"o": -1}, {"o": "1"}])
+def test_admin_rejects_non_cursor_offsets_before_query(tmp_path, value):
+    import base64
+    import json
+
+    service, _ = make_service(tmp_path)
+    cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+    try:
+        with pytest.raises(MemoryFailure) as error:
+            service.handle_rpc("memory/admin_list", {"cursor": cursor})
+        assert error.value.code == "INVALID_ARGUMENT"
+    finally:
+        service.close()
+
+
+def test_c16_staging_is_a_status_and_detail_is_flat(tmp_path):
+    service, _ = make_service(tmp_path)
+    try:
+        sid = new_ulid()
+        staged = service.backend.staging_put("分组", "agent:reviewer", sid, [0.1] * 8, 0.4)
+        item, = service.handle_rpc("memory/admin_list", {"status": "staging"})["items"]
+        assert item["id"] == staged and item["layer"] == "global"
+        assert item["status"] == "staging" and item["supersedes"] == []
+        detail = service.handle_rpc("memory/admin_get", {"id": staged})
+        assert all(detail[k] == v for k, v in item.items())
+        assert detail["item"] == item and detail["chain"] == []
+        assert not service.handle_rpc("memory/admin_list", {"layer": "session", "status": "staging"})["items"]
+        assert not service.call_tool("recall", {"query": "分组"})["items"]
+        assert service.backend.count(layer="global") == 0
+    finally:
+        service.close()
+
+
+def test_c16_predecessor_is_an_array_and_successors_are_not_predecessors(tmp_path):
+    service, _ = make_service(tmp_path)
+    try:
+        first, middle, last = [service.call_tool("remember", {"text": x})["id"]
+                               for x in ("春季", "夏季", "秋季")]
+        service.backend.supersede(first, middle)
+        service.backend.supersede(middle, last)
+        page = service.handle_rpc("memory/admin_list", {})
+        assert {row["id"]: row["supersedes"] for row in page["items"]} == {
+            first: [], middle: [first], last: [middle],
+        }
+        detail = service.handle_rpc("memory/admin_get", {"id": middle})
+        assert detail["id"] == middle and detail["supersedes"] == [first]
+        assert detail["item"]["supersedes"] == [first]
+        assert {row["id"] for row in detail["chain"]} == {first, last}
+        assert all(set(row) == {"id", "status", "created_at"} for row in detail["chain"])
+    finally:
+        service.close()
+
+
+def test_c16_large_detail_omits_only_the_redundant_legacy_alias(tmp_path):
+    from memory_module.wire import MAX_RESULT_BYTES, wire_bytes
+
+    service, _ = make_service(tmp_path)
+    try:
+        text = "🌕" * 8192
+        key = service.call_tool("remember", {"text": text})["id"]
+        detail = service.handle_rpc("memory/admin_get", {"id": key})
+        assert detail["id"] == key and detail["text"] == text and detail["chain"] == []
+        assert "item" not in detail and wire_bytes(detail) <= MAX_RESULT_BYTES
+        assert wire_bytes({**detail, "item": detail}) > MAX_RESULT_BYTES
+    finally:
+        service.close()

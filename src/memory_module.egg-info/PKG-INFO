@@ -1,8 +1,8 @@
 Metadata-Version: 2.4
 Name: memory-module
-Version: 1.0.0
+Version: 1.0.0+sdk0100
 Summary: Vade memory module: two-layer storage, dedupe, recall, admin RPC
 Requires-Python: >=3.10
-Requires-Dist: vade-sdk==0.1.*
+Requires-Dist: vade-sdk==0.10.0
 Provides-Extra: core
-Requires-Dist: vade-sdk[core]==0.1.*; extra == "core"
+Requires-Dist: vade-sdk[core]; extra == "core"
