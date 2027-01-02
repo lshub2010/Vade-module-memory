@@ -106,6 +106,14 @@
         "evolve_llm_model": {
           "type": "string",
           "maxLength": 128
+        },
+        "evolve_enabled": {
+          "type": "boolean"
+        },
+        "nudge_interval": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 50
         }
       }
     }

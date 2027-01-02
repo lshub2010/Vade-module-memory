@@ -12,9 +12,8 @@ Three rules from M4a §四 are enforced here:
 3. No `admin_update`. Editing is `archive` + `remember`; the supersedes chain is
    the audit trail.
 
-The SDK 0.1 transport only dispatches `tools/call`, `tools/cancel`,
-`module/drain`, `prompts/get` and `events/deliver`, so `server.py` exposes this
-dispatcher separately; see README "Known limitations".
+The SDK forwards only registered private methods to this dispatcher. See
+`server._build_module_app` for registration and the separate event handler.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from typing import Any, Mapping
 
 from .errors import MemoryFailure
 from .settings import MemorySettings
-from .store import MemoryBackend, MemoryRecord, StagingRecord, ULID_RE
+from .store import MemoryBackend, MemoryRecord, StagingRecord, ULID_RE, wire_session_id
 
 __all__ = ["RpcDispatcher", "handle_event", "admin_item", "MEMORY_RPC_METHODS"]
 
@@ -91,7 +90,7 @@ def admin_item(rec: MemoryRecord) -> dict[str, Any]:
         "kind": rec.kind,
         "confidence": round(float(rec.confidence), 3),
         "source": rec.source,
-        "session_id": rec.session_id,
+        "session_id": wire_session_id(rec.session_id),
         "created_at": int(rec.created_at),
         "expires_at": rec.expires_at,
         "hit_count": int(rec.hit_count),

@@ -65,7 +65,15 @@ def test_build_app_routes_events_through_both_layers(tmp_path):
     app = build_app(service)
     session_id = new_ulid()
 
+    class Granted:
+        async def request(self, method, params, *, timeout):
+            assert method == "events/subscribe"
+            assert params["topics"] == ["session.turn", "session.closed"]
+            return {"accepted": params["topics"], "rejected": []}
+
     async def scenario():
+        app._transport = Granted()
+        await app._start_event_delivery()
         stored = await app.call_tool(
             "remember",
             {"text": "会话记忆", "scope": "session"},
@@ -81,6 +89,7 @@ def test_build_app_routes_events_through_both_layers(tmp_path):
             "session.closed",
             {"session_id": session_id, "closed_at": 1_700_000_000_000, "turns": []},
         )
+        await app._stop_event_delivery()
         return closed
 
     closed = asyncio.run(scenario())
@@ -89,3 +98,132 @@ def test_build_app_routes_events_through_both_layers(tmp_path):
     # ...and M4b ran in the same delivery instead of replacing it.
     assert "evolve" in closed
     service.close()
+
+
+def test_subscription_off_denied_or_granted_pending_only(tmp_path):
+    from uuid import uuid4
+    from memory_module.server import MemoryService, build_app
+
+    async def scenario(enabled, allowed):
+        calls = []
+        generated = []
+
+        async def llm(prompt):
+            generated.append(True)
+            return json.dumps({
+                "name": "organize-notes", "description": "Group notes by subject",
+                "when_to_use": "When organizing study notes", "procedure": ["Group related notes"],
+                "pitfalls": ["Do not omit undated entries"], "verification": ["Compare note counts"],
+            })
+
+        class Link:
+            async def request(self, method, params, *, timeout):
+                calls.append((method, params))
+                if method == "events/subscribe":
+                    return {"accepted": params["topics"] if allowed else []}
+                assert method == "skill/proposal"
+                return {"status": "pending"}
+
+        service = MemoryService(
+            MemorySettings(data_dir=tmp_path / f"{enabled}-{allowed}", embedding_dim=8),
+            embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=enabled), llm=llm,
+        )
+        app = build_app(service)
+        app._transport = Link()
+        sid = uuid4().hex
+        try:
+            await app._start_event_delivery()
+            await asyncio.sleep(0)
+            await app.dispatch_event("session.turn", {
+                "session_id": sid, "turn_id": uuid4().hex, "state": "completed", "user_text": "以后都用中文回答。",
+            })
+            turns = [{"state": "completed", "turn_id": uuid4().hex,
+                      "tool_calls": [{"tool": "notes_list", "ok": True}, {"tool": "notes_count", "ok": True}]}
+                     for _ in range(3)]
+            reply = await app.dispatch_event("session.closed", {"session_id": sid, "turns": turns})
+            if enabled and allowed:
+                assert reply["evolve"]["skill_proposal"]["status"] == "proposed"
+                assert [item[0] for item in calls] == ["events/subscribe", "skill/proposal"]
+                assert calls[1][1]["derived_from"]["session_id"] == sid
+                assert calls[1][1]["action"] == "create"
+                assert service.backend.count(layer="session") == 1
+                assert service.backend.get_last_consolidate()["kind"] == "startup_backfill"
+                assert generated == [True]
+            else:
+                assert [item[0] for item in calls] == (["events/subscribe"] if enabled else [])
+                assert generated == [] and service.backend.count() == 0
+                assert service.backend.get_last_consolidate() is None
+            assert not (tmp_path / "skills").exists()
+        finally:
+            await app._stop_event_delivery()
+            service.close()
+
+    for enabled, allowed in [(False, False), (True, False), (True, True)]:
+        asyncio.run(scenario(enabled, allowed))
+
+
+def test_live_hot_controls_keep_local_opt_in_and_reauthorize(tmp_path):
+    from memory_module.server import MemoryService, build_app
+
+    class Link:
+        def __init__(self):
+            self.grants = []
+
+        async def request(self, method, params, *, timeout):
+            assert method == "events/subscribe"
+            self.grants.append(params["topics"])
+            return {"accepted": params["topics"]}
+
+    async def scenario(opt_in):
+        service = MemoryService(
+            MemorySettings(data_dir=tmp_path / str(opt_in), embedding_dim=8),
+            embedder=FakeEmbedding(dim=8), evolve=EvolveSettings(enabled=opt_in),
+        )
+        app = build_app(service)
+        app._transport = link = Link()
+        try:
+            await app._start_event_delivery()
+            await asyncio.sleep(0)
+            cfg = {"evolve_enabled": True, "nudge_interval": 5}
+            if not opt_in:
+                await app.dispatch_config(1, cfg)
+                assert service.worker is None and app._event_task is None
+                assert not link.grants
+                return
+
+            sid = new_ulid()
+            worker = service.worker
+            reviewer = worker.pipeline.reviewer
+            old_scheduler = app._event_task
+            assert old_scheduler is not None and not old_scheduler.done()
+            for _ in range(7):
+                await app.dispatch_event("session.turn", {
+                    "session_id": sid, "turn_id": new_ulid(), "state": "completed",
+                    "user_text": "继续", "tool_calls": [],
+                })
+            assert reviewer.turns_seen(sid) == 7 and len(reviewer.buffered(sid)) == 7
+            assert (await app.dispatch_config(1, cfg))["applied"]
+            assert reviewer.turns_seen(sid) == 7 and len(reviewer.buffered(sid)) == 5
+            assert not (await app.dispatch_config(1, cfg))["applied"]
+            assert not (await app.dispatch_config(2, {"nudge_interval": 4}))["applied"]
+            assert service.evolve.nudge_interval == 5
+            assert app._event_task is old_scheduler and len(link.grants) == 1
+
+            assert (await app.dispatch_config(3, {"evolve_enabled": False}))["applied"]
+            assert old_scheduler.cancelled() and app._event_task is None
+            assert not app._granted_topics and not worker._counters
+            assert reviewer.turns_seen(sid) == 0 and not reviewer.buffered(sid)
+            assert service.rpc.evolve is None
+            assert not (await app.dispatch_event("session.turn", {"session_id": sid}))["handled"]
+            assert (await app.call_tool("remember", {"text": "chapter 2"}))["ok"]
+
+            assert (await app.dispatch_config(4, cfg))["applied"]
+            assert len(link.grants) == 2 and app._granted_topics
+            assert app._event_task is not None and app._event_task is not old_scheduler
+            assert service.rpc.evolve.enabled
+        finally:
+            await app._stop_event_delivery()
+            service.close()
+
+    asyncio.run(scenario(False))
+    asyncio.run(scenario(True))

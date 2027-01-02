@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from memory_module.embed import FakeEmbedding
@@ -172,6 +174,9 @@ def test_lesson_requires_evidence_and_starts_unverified(tmp_path):
     assert stored.kind == "lesson"
     assert stored.verified_at is None
     assert stored.evidence is not None
+    recalled = service.call_tool("recall", {"query": "一条教训", "namespace": "agent:lessons"})["items"][0]
+    assert recalled["kind"] == "lesson" and recalled["evidence"] == lesson.evidence
+    assert recalled["verified_at"] is None
 
 
 def test_session_scope_needs_core_injection_and_rejects_namespace(tmp_path):
@@ -242,9 +247,12 @@ def test_recall_argument_edges(tmp_path):
 
 
 def test_recall_token_budget_clips_only_the_returned_copy(tmp_path):
-    service, _, _ = make_service(tmp_path, recall_token_limit=40)
-    service.call_tool("remember", {"text": "记忆" * 100})  # 200 chars -> over 40*4
-    item = service.call_tool("recall", {"query": "记忆", "k": 5})["items"][0]
-    assert len(item["text"]) <= 160
+    service, _, _ = make_service(tmp_path, recall_token_limit=240)
+    service.call_tool("remember", {"text": "记忆" * 100})
+    result = service.call_tool("recall", {"query": "记忆", "k": 5})
+    item = result["items"][0]
+    assert item["text"].endswith("…")
+    assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 240
     stored = service.backend.get(item["id"])
     assert stored is not None and len(stored.text) == 200
+    service.close()

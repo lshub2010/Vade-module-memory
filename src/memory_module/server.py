@@ -10,18 +10,19 @@ that knows `vade_sdk` exists:
 3. it owns the manifest extras M4b needs: `role=evolve`, `injects=[session_id]`
    and `subscriptions=[session.turn, session.closed]` (M4a §三).
 
-The private RPCs (`memory/read_session`, `memory/admin_*`) are exposed through
-`handle_rpc` / `handle_event`. Stock vade-sdk 0.1 does not dispatch unknown
-method names, so core integration needs the small hook described in README
-"Known limitations"; the dispatcher itself is complete and tested.
+The private RPCs (`memory/read_session`, `memory/admin_*`) are registered via
+`ModuleApp.on_rpc`. Session context is read from the SDK, never from tool
+arguments. Schema-only apps do not register private handlers.
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import json
 import logging
+import os
 import sys
 from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence
@@ -32,11 +33,13 @@ from .errors import MemoryFailure
 from .evolve.config import EvolveSettings
 from .evolve.openai_compat import OpenAICompatLLM
 from .evolve.pipeline import EvolvePipeline
+from .evolve.revision_sync import KEY as REVISION_KEY, CloseRevisions
+from .evolve.session_policy import LIMITS as SESSION_LIMITS, SessionPolicy
 from .evolve.skillgen import SkillGenerator
 from .evolve.worker import EvolveWorker
 from .rpc import MEMORY_RPC_METHODS, RpcDispatcher, handle_event as dispatch_event
 from .settings import MemorySettings
-from .store import MemoryBackend, SqliteBackend
+from .store import MemoryBackend, SqliteBackend, storage_session_id, wire_session_id
 
 __all__ = [
     "MODULE_ID",
@@ -181,6 +184,7 @@ class MemoryService:
         #: connection state without re-reading the environment.
         #: Without it, `handle_event` stays exactly M4a's TTL behaviour.
         self.evolve = evolve
+        self._core_evolve_enabled = True  # can only narrow the local opt-in
         self.llm = llm
         #: RFC-0018: last `module/config` revision applied. 0 = none yet.
         self.config_revision = 0
@@ -206,7 +210,10 @@ class MemoryService:
             self.worker = EvolveWorker(
                 pipeline,
                 evolve,
-                skillgen=SkillGenerator(evolve, llm=llm, clock=clock, model=str(evolve.model or "")),
+                skillgen=SkillGenerator(
+                    evolve, llm=llm, clock=clock, model=str(evolve.model or ""),
+                    token_budget=pipeline.token_budget,
+                ),
                 propose=propose,
                 catalog=skill_catalog,
             )
@@ -230,6 +237,14 @@ class MemoryService:
         if revision <= self.config_revision and resend:
             return False
         changed = False
+        gate = values.get("evolve_enabled", self._core_evolve_enabled)
+        if not isinstance(gate, bool):
+            raise ValueError("evolve_enabled must be boolean")
+        interval = values.get("nudge_interval")
+        updated_evolve = self.evolve
+        if "nudge_interval" in values and updated_evolve is not None:
+            # EvolveSettings rejects booleans and values outside 5..50.
+            updated_evolve = replace(updated_evolve, nudge_interval=interval)
         settings = self.settings
         base_url = values.get("evolve_llm_base_url")
         model = values.get("evolve_llm_model")
@@ -275,6 +290,15 @@ class MemoryService:
                 "config accepted revision=%s after a lower revision=%s (re-run, no change)",
                 revision, self.config_revision,
             )
+        if self.evolve != updated_evolve:
+            self.evolve = updated_evolve
+            if self.worker is not None:
+                self.worker.update_review_interval(updated_evolve)
+            changed = True
+        if gate != self._core_evolve_enabled:
+            self._core_evolve_enabled = gate
+            changed = True
+        self.rpc.evolve = self.evolve if gate else None
         self.config_revision = revision
         self.config_values = dict(values)
         return changed
@@ -315,15 +339,43 @@ class MemoryService:
                 "INVALID_ARGUMENT",
                 f"unknown argument(s) {extra}; session_id is injected by core and is not a tool argument",
             )
-        with self.tools.session_scope(session_id):
+        key = storage_session_id(session_id) if session_id is not None else None
+        with self.tools.session_scope(key):
             return function(**payload)
 
     def handle_rpc(self, method: str, params: Any = None) -> dict[str, Any]:
+        if method == "memory/read_session" and isinstance(params, Mapping):
+            params = {**params, "session_id": storage_session_id(params.get("session_id"))}
         return self.rpc.dispatch(method, params)
 
     def handle_event(self, topic: str, payload: Any = None) -> dict[str, Any]:
         """M4a's event slice only (TTL re-base). Kept sync for existing callers."""
-        return dispatch_event(self.backend, topic, payload)
+        return self._dispatch_storage_event(topic, self._event_for_storage(topic, payload))
+
+    @staticmethod
+    def _event_for_storage(topic: str, payload: Any) -> Any:
+        if topic not in SUBSCRIPTIONS or not isinstance(payload, Mapping):
+            return payload
+        session_id = payload.get("session_id")
+        if session_id is None and isinstance(payload.get("session"), Mapping):
+            session_id = payload["session"].get("id")
+        # C-06 binds an entire close to the envelope. Do not consume a
+        # conflicting nested identity, even if its turn_id happens to match.
+        if topic == "session.closed":
+            for field in ("turns", "tail"):
+                rows = payload.get(field)
+                if isinstance(rows, list) and any(
+                    isinstance(row, Mapping) and row.get("session_id", session_id) != session_id
+                    for row in rows
+                ):
+                    raise MemoryFailure("INVALID_ARGUMENT", "conflicting close event session")
+        return {**payload, "session_id": storage_session_id(session_id)}
+
+    def _dispatch_storage_event(self, topic: str, payload: Any) -> dict[str, Any]:
+        reply = dispatch_event(self.backend, topic, payload)
+        if "session_id" in reply:
+            reply["session_id"] = wire_session_id(reply["session_id"])
+        return reply
 
     async def handle_event_async(self, topic: str, payload: Any = None) -> dict[str, Any]:
         """M4a's TTL handling **and** the M4b worker, in that order.
@@ -332,9 +384,10 @@ class MemoryService:
         bookkeeping, not an evolution trigger. Evolve runs after it so a closed
         session's summary sees the same row state the TTL path just wrote.
         """
-        result = dispatch_event(self.backend, topic, payload)
+        payload = self._event_for_storage(topic, payload)
+        result = self._dispatch_storage_event(topic, payload)
         worker = self.worker
-        if worker is None or not worker.enabled:
+        if worker is None or not worker.enabled or not self._core_evolve_enabled:
             return result
         evolved = await worker.on_event(topic, payload)
         return {**result, "evolve": evolved}
@@ -406,7 +459,38 @@ def _adapt(
 def _build_module_app(service: Any) -> Any:
     from vade_sdk import ModuleApp, ToolSpec
 
+    policy = None
+    if (os.getenv("MEMORY_EVOLVE_SESSION_POLICY") == "1"
+            and getattr(service, "worker", None) is not None
+            and isinstance(service.backend, SqliteBackend)):
+        from vade_sdk import transport
+
+        live_config = getattr(transport, "in_live_config_grant", None)
+        if callable(live_config):
+            policy = SessionPolicy(service.worker)
+
+    revisions = None
+    if os.getenv("MEMORY_EVOLVE_ACTIVE_REVISIONS") == "1":
+        active = service.worker is not None if hasattr(service, "worker") else EvolveSettings.from_env().enabled
+        if active:
+            revisions = CloseRevisions()
+
     class _App(ModuleApp):
+        async def dispatch_event(self, topic: str, payload: Any = None) -> Any:
+            if revisions is not None and topic == "session.closed":
+                # Capture before SDK serialization: another close may arrive
+                # while this handler waits for the preceding turn to finish.
+                with revisions.bind_close():
+                    return await super().dispatch_event(topic, payload)
+            return await super().dispatch_event(topic, payload)
+
+        async def _stop_event_delivery(self) -> None:
+            if policy is not None:
+                policy.revoke(disconnected=self._transport is None)
+            if revisions is not None:
+                revisions.clear(disconnected=self._transport is None)
+            await super()._stop_event_delivery()
+
         def _manifest_with(self, tools: Mapping[str, Any]) -> dict[str, Any]:
             payload = super()._manifest_with(tools)
             # C-03 optional fields; core reads them but the 0.1 SDK constructor
@@ -421,8 +505,18 @@ def _build_module_app(service: Any) -> Any:
                 "properties": {
                     "evolve_llm_base_url": {"type": "string", "maxLength": 512},
                     "evolve_llm_model": {"type": "string", "maxLength": 128},
+                    "evolve_enabled": {"type": "boolean"},
+                    "nudge_interval": {"type": "integer", "minimum": 5, "maximum": 50},
                 }
             }
+            if policy is not None:
+                payload["capabilities"]["config"]["properties"].update(
+                    {name: dict(spec) for name, spec in SESSION_LIMITS.items()}
+                )
+            if revisions is not None:
+                payload["capabilities"]["config"]["properties"][REVISION_KEY] = {
+                    "type": "string", "maxLength": 4096,
+                }
             return payload
 
     app = _App(
@@ -458,12 +552,70 @@ def _build_module_app(service: Any) -> Any:
                 method,
                 lambda params, _method=method: service.handle_rpc(_method, params),
             )
-        app.on_event(lambda topic, payload: service.handle_event_async(topic, payload))
+        # The manifest declares what we can consume, not permission to do
+        # so. Only an explicitly enabled worker requests a subscription.
+        worker = service.worker
+        if worker is not None and worker.enabled:
+            async def managed_event(topic: str, payload: Any) -> Any:
+                if not policy.ready:
+                    # No fresh authenticated policy on this grant. M4a's
+                    # existing close bookkeeping must not depend on M4b.
+                    return service.handle_event(topic, payload)
+                return await service.handle_event_async(topic, payload)
+
+            app.on_event(service.handle_event_async if policy is None else managed_event)
+            app.subscribe_events(
+                worker.topics(),
+                redact=worker.settings.redact,
+                while_subscribed=worker.while_subscribed,
+            )
+            worker.bind_proposal_sink(app.propose_skill)
+            if revisions is not None:
+                worker.bind_revision_catalog(revisions.catalog)
         # RFC-0018: only modules that declared `capabilities.config` get here.
         if hasattr(app, "on_config"):
-            app.on_config(
-                lambda revision, values: service.apply_config(revision, values)
-            )
+            config_lock = asyncio.Lock()
+
+            async def configure(revision: int, values: Mapping[str, Any]) -> bool:
+                async with config_lock:
+                    if policy is not None and SESSION_LIMITS.keys() & values.keys():
+                        if values.keys() == SESSION_LIMITS.keys():
+                            if (live_config(app) and service._core_evolve_enabled
+                                    and app._granted_topics == frozenset(SUBSCRIPTIONS)):
+                                return policy.receive(revision, values)
+                            return False
+                        # Partial or mixed updates cannot set limits; never
+                        # swallow the ordinary channel's revocation signal.
+                        if REVISION_KEY in values and revisions is not None:
+                            revisions.clear()
+                        values = {k: v for k, v in values.items()
+                                  if k not in SESSION_LIMITS and k != REVISION_KEY}
+                        if not values:
+                            return False
+                    if REVISION_KEY in values:
+                        # Never persist revision hints in ordinary config or
+                        # accept them before a live, explicitly granted close.
+                        if (len(values) == 1 and revisions is not None and app._transport is not None
+                                and "session.closed" in app._granted_topics and not app.draining):
+                            return revisions.receive(revision, values[REVISION_KEY])
+                        if revisions is not None:
+                            revisions.clear()
+                        values = {k: v for k, v in values.items() if k != REVISION_KEY}
+                        if not values:
+                            return False
+                    switch = values.get("evolve_enabled")
+                    toggled = False
+                    if worker is not None and "evolve_enabled" in values and switch is not True:
+                        # Revocation wins even if another field is malformed.
+                        toggled = await app.set_event_delivery_enabled(False)
+                        worker.forget_sessions()
+                    changed = service.apply_config(revision, values)
+                    if worker is not None and switch is True:
+                        # A positive control signal only asks for reauthorization.
+                        toggled = await app.set_event_delivery_enabled(True)
+                    return changed or toggled
+
+            app.on_config(configure)
     return app
 
 
@@ -483,21 +635,16 @@ class _SchemaOnlyService:
         return None
 
 
+def _runtime_service() -> MemoryService:
+    # The local opt-in is mandatory even when Core enables evolution.
+    settings = MemorySettings.from_env()
+    evolve = EvolveSettings.from_env()
+    return build_service(settings, evolve=evolve, llm=build_evolve_llm(settings, evolve))
+
+
 def build_app(service: MemoryService | _SchemaOnlyService | None = None) -> Any:
-    """Build the `ModuleApp`. The SDK is imported here, not at module import."""
-    if service is None:
-        # `MEMORY_EVOLVE_ENABLED=1` is the only way evolve turns on; without it
-        # the service is byte-for-byte M4a (no worker, no subscription).
-        settings = MemorySettings.from_env()
-        evolve = EvolveSettings.from_env()
-        # `llm=None` unless `MEMORY_EVOLVE_LLM_BASE_URL` is set: the four model
-        # triggers then degrade to pure rules, which is the documented default.
-        service = build_service(
-            settings,
-            evolve=evolve,
-            llm=build_evolve_llm(settings, evolve),
-        )
-    return _build_module_app(service)
+    """Build the ModuleApp. The SDK is imported here, not at module import."""
+    return _build_module_app(_runtime_service() if service is None else service)
 
 
 def handle_rpc(service: MemoryService, method: str, params: Any = None) -> dict[str, Any]:
@@ -652,11 +799,15 @@ def main(argv: list[str] | None = None) -> int:
             return _run_rpc_cli(args)
         if "--event" in args:
             return _run_event_cli(args)
-        if "--print-manifest" in args or "--check" in args:
+        if any(flag in args for flag in ("--print-manifest", "--check", "--health", "--help", "-h", "--version")):
             return build_app(_SchemaOnlyService(MemorySettings.from_env())).run(args)
         if "--standalone" in args and "--core" not in args:
             return _run_standalone_cli(args)
-        return build_app().run(args)
+        service = _runtime_service()
+        try:
+            return build_app(service).run(args)
+        finally:
+            service.close()
     except StartupError as exc:
         # A dimension/model mismatch must be one readable line, not a traceback
         # (M4a §六 test 6). Exit 2 is the module's "cannot start" code.
