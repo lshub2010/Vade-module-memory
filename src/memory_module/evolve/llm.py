@@ -7,7 +7,7 @@ same rules (M4b §六/§六·五):
 * a parse failure is retried **once** with the error appended to the prompt;
 * timeout / provider error / second parse failure degrades the trigger, logs
   `evolve_degraded` and never raises into the session;
-* the four model triggers share `evolve.daily_token_budget`; exhaustion
+* the pipeline's model calls share `evolve.daily_token_budget`; exhaustion
   degrades to pure rules, it does not queue work for tomorrow.
 
 The callable is injected (`async def call(prompt: str) -> str`), so tests and
@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
@@ -79,10 +80,11 @@ class DailyBudget:
     clock: Callable[[], int]
     spent: int = 0
     _day: str = field(default="", repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     @property
     def unlimited(self) -> bool:
-        return self.limit <= 0
+        return self.limit == 0
 
     def _roll(self) -> None:
         today = time.strftime("%Y-%m-%d", time.gmtime(int(self.clock())))
@@ -91,20 +93,30 @@ class DailyBudget:
             self.spent = 0
 
     def remaining(self) -> int | None:
-        if self.unlimited:
-            return None
-        self._roll()
-        return max(0, self.limit - self.spent)
+        with self._lock:
+            self._roll()
+            return None if self.unlimited else max(0, self.limit - self.spent)
+
+    def _charge(self, tokens: int, *, incurred: bool) -> bool:
+        # One synchronous critical section, never held across a model await.
+        # Unlimited removes the gate, not accounting. Already-received output
+        # cannot be refunded, so the estimate may exceed the limit.
+        amount = max(0, int(tokens))
+        with self._lock:
+            self._roll()
+            projected = self.spent + amount
+            allowed = self.unlimited or projected <= self.limit
+            if allowed or incurred:
+                self.spent = projected
+            return allowed
 
     def try_spend(self, tokens: int) -> bool:
-        amount = max(0, int(tokens))
-        if self.unlimited:
-            return True
-        self._roll()
-        if self.spent + amount > self.limit:
-            return False
-        self.spent += amount
-        return True
+        """Reserve an input before dispatch; rejected inputs cost nothing."""
+        return self._charge(tokens, incurred=False)
+
+    def record_output(self, tokens: int) -> bool:
+        """Book observed output even if malformed or over the remaining limit."""
+        return self._charge(tokens, incurred=True)
 
 
 @dataclass
@@ -141,7 +153,10 @@ class EvolveLLM:
         self.settings = settings
         self.timeout_s = float(timeout_s)
         now = clock or (lambda: int(time.time()))
-        self.budget = budget or DailyBudget(settings.daily_token_budget, now)
+        limit = settings.daily_token_budget
+        if budget is not None and limit and (budget.unlimited or budget.limit > limit):
+            raise ValueError("shared token budget cannot exceed local policy")
+        self.budget = budget if budget is not None else DailyBudget(limit, now)
         self._log = logger or _log
 
     def set_call(self, call: LlmCallable | None) -> None:
@@ -166,13 +181,6 @@ class EvolveLLM:
         like a parse error (output validation is part of "did we get usable
         JSON"), so it also gets the single retry.
         """
-        if self._call is None:
-            self._log.warning("evolve_degraded trigger=%s reason=no_llm", label)
-            return LlmResult(None, error="no_llm")
-        if not self.budget.try_spend(estimate_tokens(prompt)):
-            self._log.warning("evolve_budget_exhausted trigger=%s", label)
-            return LlmResult(None, error="budget")
-
         last_error = ""
         raw = ""
         for attempt in (1, 2):
@@ -182,20 +190,36 @@ class EvolveLLM:
                     f"{prompt}\n\n[parse_error] {last_error}\n"
                     "Return exactly one JSON object. No markdown fence, no prose."
                 )
+            call = self._call
+            if call is None:
+                self._log.warning("evolve_degraded trigger=%s reason=no_llm", label)
+                return LlmResult(None, attempts=attempt - 1, error="no_llm")
+            if not self.budget.try_spend(estimate_tokens(current)):
+                self._log.warning("evolve_budget_exhausted trigger=%s", label)
+                return LlmResult(None, attempts=attempt - 1, error="budget")
             try:
-                raw = await asyncio.wait_for(self._call(current), timeout=self.timeout_s)
+                raw = await asyncio.wait_for(call(current), timeout=self.timeout_s)
             except (TimeoutError, asyncio.TimeoutError):
                 self._log.warning(
                     "evolve_degraded trigger=%s reason=timeout after=%ss", label, self.timeout_s
                 )
-                return LlmResult(None, attempts=attempt, error="timeout")
+                return LlmResult(None, attempts=attempt, error="timeout", retried=attempt == 2)
             except Exception as exc:  # provider error of any shape: degrade, never raise
                 self._log.warning(
                     "evolve_degraded trigger=%s reason=%s", label, type(exc).__name__
                 )
-                return LlmResult(None, attempts=attempt, error="exception")
+                return LlmResult(None, attempts=attempt, error="exception", retried=attempt == 2)
 
             text = raw if isinstance(raw, str) else ""
+            if text and not self.budget.record_output(estimate_tokens(text)):
+                # Do not leak an over-budget response to the summary fallback.
+                self._log.warning("evolve_budget_exhausted trigger=%s", label)
+                return LlmResult(None, attempts=attempt, error="budget", retried=attempt == 2)
+            if self._call is not call:
+                # Keep incurred usage, but never replay old input to a newly
+                # configured provider after the first response failed to parse.
+                self._log.warning("evolve_degraded trigger=%s reason=rebound", label)
+                return LlmResult(None, attempts=attempt, error="rebound", retried=attempt == 2)
             try:
                 payload = parse_strict_json(text)
                 if validate is not None:
@@ -207,7 +231,6 @@ class EvolveLLM:
                 self._log.warning("evolve_degraded trigger=%s reason=parse", label)
                 return LlmResult(None, raw=text, attempts=2, error="parse", retried=True)
 
-            self.budget.try_spend(estimate_tokens(text))
             return LlmResult(payload, raw=text, attempts=attempt, retried=attempt == 2)
 
         return LlmResult(None, raw=raw if isinstance(raw, str) else "", attempts=2,

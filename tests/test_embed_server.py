@@ -229,6 +229,42 @@ async def test_sdk_registers_private_rpc_and_passes_context_session(tmp_path):
     service.close()
 
 
+async def test_sdk_private_rpc_session_isolation_and_admin_lifecycle(tmp_path):
+    """Exercise all seven registrations through the real SDK dispatch surface."""
+    service = make_service(tmp_path)
+    try:
+        app = build_app(service)
+        assert set(app.tool_names) == {"remember", "recall", "forget"}
+        session = new_ulid()
+        payload = {"text": "仅当前会话", "scope": "session"}
+        saved = await app.call_tool("remember", payload, context={"session_id": session})
+        assert saved["ok"], saved
+        # A call without a context must not inherit the preceding session.
+        denied = await app.call_tool("remember", payload)
+        assert denied["error"]["code"] == "PERMISSION_DENIED"
+        other = await app.dispatch_rpc("memory/read_session", {"session_id": new_ulid()})
+        assert other["items"] == []
+        own = await app.dispatch_rpc("memory/read_session", {"session_id": session})
+        assert [row["id"] for row in own["items"]] == [saved["result"]["id"]]
+
+        candidate = service.backend.staging_put(
+            "候选偏好", "user:default", session, [0.1] * 8, 0.8
+        )
+        promoted = await app.dispatch_rpc("memory/admin_promote", {"id": candidate, "by": "test"})
+        mid = promoted["id"]
+        page = await app.dispatch_rpc("memory/admin_list", {"layer": "global", "status": "active"})
+        assert [row["id"] for row in page["items"]] == [mid]
+        actor = {"id": mid, "by": "test"}
+        await app.dispatch_rpc("memory/admin_archive", {**actor, "reason": "manual"})
+        assert (await app.dispatch_rpc("memory/admin_stats", {}))["archived_count"] == 1
+        await app.dispatch_rpc("memory/admin_restore", actor)
+        detail = await app.dispatch_rpc("memory/admin_get", {"id": mid})
+        assert detail["item"]["status"] == "active"
+        assert detail["item"]["promoted_by"] == "admin:test"
+    finally:
+        service.close()
+
+
 async def test_sdk_private_rpc_unknown_is_not_found(tmp_path):
     service = make_service(tmp_path)
     app = build_app(service)
@@ -298,3 +334,64 @@ def test_startup_dimension_mismatch_is_a_readable_cli_error(tmp_path):
     assert completed.returncode == 2
     assert "dimension" in completed.stderr.lower() or "dim=8" in completed.stderr
     assert "Traceback" not in completed.stderr
+
+
+async def test_core_hex_session_roundtrip_over_sdk_and_private_dispatch(tmp_path):
+    import uuid
+    from memory_module.store import storage_session_id, wire_session_id, ULID_RE
+    from vade_sdk.transport import Client
+
+    # Use the Core generator in the sibling checkout, or its stdlib equivalent
+    # when testing the independently packaged module without the Core sources.
+    try:
+        from vade.session.models import new_id
+    except ImportError:
+        new_id = lambda: uuid.uuid4().hex
+    first, second, legacy = new_id(), new_id(), new_ulid()
+    identities = [first, second, legacy, "0" * 32, "f" * 32, "0" * 26, "7" + "Z" * 25]
+    keys = [storage_session_id(sid) for sid in identities]
+    assert len(set(keys)) == len(identities)
+    assert all(ULID_RE.fullmatch(key) for key in keys)
+    assert [wire_session_id(key) for key in keys] == identities
+
+    service = make_service(tmp_path)
+    client = object.__new__(Client)
+    client.app = build_app(service)
+    responses = []
+
+    async def reply(_rid, value):
+        responses.append(value)
+
+    async def fail(_rid, code, message):
+        pytest.fail(f"unexpected private RPC error {code}: {message}")
+
+    client._reply = reply
+    client._reply_error = fail
+    async def rpc(method, **params):
+        await client._handle_request({"method": method, "id": 1, "params": params})
+        return responses[-1]
+    try:
+        saved = {}
+        for sid in [first, second, legacy]:
+            r = await rpc("tools/call", tool="remember", args={"scope": "session", "text": "同一句话"},
+                          ctx={"session_id": sid})
+            assert r["ok"], r
+            saved[sid] = r["result"]["id"]
+        assert len(set(saved.values())) == 3
+        for sid, mem_id in saved.items():
+            page = await rpc("memory/read_session", session_id=sid)
+            assert [row["id"] for row in page["items"]] == [mem_id]
+            detail = await rpc("memory/admin_get", id=mem_id)
+            assert detail["item"]["session_id"] == sid
+        denied = await rpc("tools/call", tool="forget", args={"id": saved[first]}, ctx={"session_id": second})
+        assert denied["error"]["code"] == "NOT_FOUND"
+        for invalid in ["", first + " ", first + "\n", "x" * 32, storage_session_id(first)]:
+            r = await rpc("tools/call", tool="remember", args={"scope": "session", "text": "无效"},
+                          ctx={"session_id": invalid})
+            assert r["error"]["code"] == "INVALID_ARGUMENT"
+        assert service.backend.count(layer="global") == 0
+        assert service.backend.count(layer="session") == 3
+        closed = service.handle_event("session.closed", {"session_id": first})
+        assert closed["updated"] == 1 and closed["session_id"] == first
+    finally:
+        service.close()
